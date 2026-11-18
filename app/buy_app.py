@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tkinter as tk
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -175,6 +176,7 @@ class BuyApp:
         self.tmpdir = None
         self.rows: list[OrderRow] = []
         self.first_error = None
+        self.started_at = 0.0
         self.available = None      # Coinbase USD balance in the key's portfolio
         self.spendable = None      # what can be spent after the maker fee
         self.fee_rate = Decimal("0")
@@ -535,6 +537,9 @@ class BuyApp:
 
     def on_buy(self):
         if self.proc is not None:
+            # A fast double-click on Buy must not immediately stop the run it just started
+            if time.time() - self.started_at < 2:
+                return
             return self.on_stop()
         amounts, errors = self.parse_order()
         if errors:
@@ -569,6 +574,7 @@ class BuyApp:
             cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
             env={**os.environ, "PYTHONUNBUFFERED": "1"},
         )
+        self.started_at = time.time()
         threading.Thread(target=self._read_output, args=(self.proc,), daemon=True).start()
         self.set_running(True)
 

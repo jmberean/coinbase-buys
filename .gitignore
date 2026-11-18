@@ -51,3 +51,4 @@ Thumbs.db
 .claude
 # Mac app state
 .last_order.json
+.bot.lock

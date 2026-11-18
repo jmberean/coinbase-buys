@@ -75,6 +75,17 @@ class MainEndToEndTests(unittest.TestCase):
         rest = FakeRestClient(auto_fill=True, usd='20.08')
         self.assertEqual(self.run_main(make_config(), rest), 0)
 
+    def test_second_concurrent_run_is_refused(self):
+        held = main.acquire_run_lock()
+        self.assertIsNotNone(held)
+        try:
+            rest = FakeRestClient(auto_fill=True)
+            self.assertEqual(self.run_main(make_config(), rest), 1)
+            self.assertEqual(rest.placed, [])
+        finally:
+            held.close()
+        self.assertEqual(self.run_main(make_config(), FakeRestClient(auto_fill=True)), 0)
+
     def test_balance_flag_prints_json(self):
         import io, contextlib
         rest = FakeRestClient(usd='123.45', maker_fee='0.0025')

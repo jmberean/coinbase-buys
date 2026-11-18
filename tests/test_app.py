@@ -143,6 +143,17 @@ class AppModeTests(unittest.TestCase):
         self.set_values("1.01", "1.01")
         self.assertEqual(self.app.parse_order()[1], [])
 
+    def test_double_click_does_not_stop_a_run_it_just_started(self):
+        import time
+        self.app.proc = mock.Mock(poll=mock.Mock(return_value=None))
+        self.app.started_at = time.time()
+        self.app.on_buy()                       # second click of a double-click
+        self.app.proc.send_signal.assert_not_called()
+        self.app.started_at = time.time() - 5
+        self.app.on_buy()                       # a deliberate Stop later still works
+        self.app.proc.send_signal.assert_called_once()
+        self.app.proc = None
+
     def test_balance_is_shown_minus_fee(self):
         self.app.on_balance({"usd_available": "100.00", "maker_fee_rate": "0.004"})
         self.assertEqual(self.app.spendable, D('99.60'))

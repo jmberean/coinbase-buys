@@ -40,6 +40,7 @@ class PlaceResult:
     """Outcome of a placement the exchange answered (accepted or rejected)."""
     order_id: Optional[str]
     error: Optional[str] = None
+    outcome_unknown: bool = False  # the order may exist on the exchange; do not re-place
 
     @property
     def success(self) -> bool:
@@ -55,6 +56,7 @@ class Exchange(Protocol):
                             base_size: Decimal, limit_price: Decimal) -> PlaceResult: ...
     def get_order(self, order_id: str) -> Optional[OrderSnapshot]: ...
     def list_open_orders(self, product_ids: list[str]) -> list[OrderSnapshot]: ...
+    def find_order_by_client_id(self, product_id: str, client_order_id: str) -> Optional[OrderSnapshot]: ...
     def cancel_orders(self, order_ids: list[str]) -> None: ...
 
 
@@ -180,6 +182,14 @@ class CoinbaseExchange:
             if not _field(resp, 'has_next', False) or not cursor:
                 return orders
 
+    def find_order_by_client_id(self, product_id: str, client_order_id: str) -> Optional[OrderSnapshot]:
+        """Search recent orders in ANY status (an order can fill instantly). Raises if it can't check."""
+        resp = self._call(self.rest.list_orders, product_ids=[product_id], limit=100)
+        for o in _field(resp, 'orders') or []:
+            if _field(o, 'client_order_id') == client_order_id:
+                return _snapshot(o)
+        return None
+
     def cancel_orders(self, order_ids: list[str]) -> None:
         if order_ids:
             self._call(self.rest.cancel_orders, order_ids=order_ids)
@@ -223,6 +233,10 @@ class SimulatedExchange:
 
     def list_open_orders(self, product_ids: list[str]) -> list[OrderSnapshot]:
         return []  # simulated orders fill immediately
+
+    def find_order_by_client_id(self, product_id: str, client_order_id: str) -> Optional[OrderSnapshot]:
+        with self._lock:
+            return next((o for o in self._orders.values() if o.client_order_id == client_order_id), None)
 
     def cancel_orders(self, order_ids: list[str]) -> None:
         return None

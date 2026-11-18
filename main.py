@@ -9,6 +9,7 @@ Coinbase Advanced post-only portfolio buyer.
 """
 
 import argparse
+import fcntl
 import json
 import logging
 import signal
@@ -32,6 +33,7 @@ from utils.network import force_ipv4
 from utils.validators import register_secret, sanitize_error_message
 
 PRODUCT_SPECS_FALLBACK = Path("data/coinbase_product_specs.json")
+RUN_LOCK = Path(".bot.lock")
 
 logger = logging.getLogger('bot')
 stop_event = threading.Event()
@@ -140,6 +142,17 @@ def print_balance(config: dict) -> int:
     return 0
 
 
+def acquire_run_lock():
+    """Only one buy at a time (e.g. two app windows, or app + terminal). Released on exit."""
+    handle = open(RUN_LOCK, "w")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        return None
+    return handle
+
+
 def main(argv=None) -> int:
     args = parse_args(argv)
     signal.signal(signal.SIGINT, _handle_signal)
@@ -156,6 +169,11 @@ def main(argv=None) -> int:
     register_secret(config['api'].api_secret)
     if args.balance:
         return print_balance(config)
+
+    run_lock = acquire_run_lock()
+    if run_lock is None:
+        print("❌ Another buy is already running - wait for it to finish (or stop it) first.")
+        return 1
 
     lc = config['logging']
     setup_logger(Path(lc.log_directory), lc.level, lc.console_output, lc.max_log_files)

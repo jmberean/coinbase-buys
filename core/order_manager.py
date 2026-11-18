@@ -71,19 +71,22 @@ class OrderClient:
         try:
             return self.exchange.place_post_only_buy(client_order_id, product_id, base_size, limit_price)
         except ExchangeError as e:
-            # Ambiguous: the order may or may not exist on the exchange
+            # Ambiguous: the order may or may not exist (and may even have filled already)
             logger.warning(f"    ⚠️ Placement request errored ({e}); checking whether it landed")
-            existing = self.find_open_order_by_client_id(product_id, client_order_id)
-            if existing:
-                logger.info(f"    ✅ Order did land on the exchange: {existing}")
-                return PlaceResult(order_id=existing)
-            return PlaceResult(order_id=None, error=str(e))
-
-    def find_open_order_by_client_id(self, product_id: str, client_order_id: str) -> Optional[str]:
-        for order in self.list_open_orders([product_id]):
-            if order.client_order_id == client_order_id:
-                return order.order_id
-        return None
+            for attempt in range(3):
+                try:
+                    found = self.exchange.find_order_by_client_id(product_id, client_order_id)
+                except ExchangeError as lookup_error:
+                    logger.warning(f"    ⚠️ Lookup attempt {attempt + 1} failed: {lookup_error}")
+                    time.sleep(0.5 * (attempt + 1))
+                    continue
+                if found is None:
+                    return PlaceResult(order_id=None, error=str(e))  # confirmed: it never landed
+                logger.info(f"    ✅ Order did land on the exchange: {found.order_id} ({found.status})")
+                self.market_data.orders.update(found.order_id, found.status, found.filled_size, found.filled_value)
+                return PlaceResult(order_id=found.order_id)
+            return PlaceResult(order_id=None, error=f"{e}; could not confirm whether the order exists",
+                               outcome_unknown=True)
 
     def list_open_orders(self, product_ids: list[str]) -> list[OrderSnapshot]:
         try:
@@ -103,16 +106,21 @@ class OrderClient:
             logger.warning(f"⚠️ Cancel failed for {order_ids}: {e}")
             return False
 
-    def cancel_and_settle(self, order_id: str, timeout: float = 5.0) -> None:
-        """Cancel an order and wait until its final fill is known."""
+    def cancel_and_settle(self, order_id: str, timeout: float = 5.0) -> bool:
+        """Cancel an order and wait until its final fill is known. False if that can't be confirmed."""
         self.cancel([order_id])
         deadline = time.time() + timeout
+        retried = False
         while time.time() < deadline:
             f = self.refresh_order(order_id)
             if f and f.status in TERMINAL_STATUSES:
-                return
+                return True
+            if not retried and time.time() > deadline - timeout / 2:
+                self.cancel([order_id])  # the first cancel request may have been lost
+                retried = True
             time.sleep(0.25)
-        logger.warning(f"    ⚠️ Order {order_id} not confirmed terminal after cancel")
+        logger.warning(f"    ⚠️ Order {order_id} not confirmed closed after cancel")
+        return False
 
     def refresh_order(self, order_id: str) -> Optional[OrderFill]:
         """Fetch an order via REST and merge it into the order store."""
@@ -202,7 +210,9 @@ class BuyJob:
             if self.reprices >= self.config.max_reprices:
                 raise StopBuying(f"max reprices ({self.config.max_reprices})")
             logger.info(f"    🏃 Outbid ({self.current_price} < bid {bid}); repricing")
-            self.orders.cancel_and_settle(self.current)
+            if not self.orders.cancel_and_settle(self.current):
+                # The old order might still be live; placing another could double-buy
+                raise StopBuying("could not confirm the outbid order was cancelled")
             self.current = None
             self.reprices += 1
             return
@@ -238,6 +248,9 @@ class BuyJob:
         )
         if result.success:
             self._on_placed(result.order_id, limit_price)
+        elif result.outcome_unknown:
+            # Never risk a duplicate; exit cleanup cancels any run-tagged order still open
+            raise StopBuying(f"placement outcome unknown ({result.error})")
         else:
             self._on_rejected(result.error or 'Unknown error')
 
@@ -268,8 +281,9 @@ class BuyJob:
 
     def _finish(self, stop_reason: Optional[str]) -> TradeResult:
         """Cancel anything still resting, settle final fills, and report."""
-        if self.current:
-            self.orders.cancel_and_settle(self.current)
+        if self.current and not self.orders.cancel_and_settle(self.current):
+            note = f"order {self.current} may still be open — check Coinbase"
+            stop_reason = f"{stop_reason}; {note}" if stop_reason else note
 
         filled_size, filled_value = self._filled()
         completion = self._completion()

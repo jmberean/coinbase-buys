@@ -150,6 +150,43 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(ex.orders[ex.placed[0]]['status'], 'CANCELLED')
 
 
+class DuplicateSafetyTests(unittest.TestCase):
+    """Network failures at the worst moment must never lead to buying twice."""
+
+    def test_order_that_filled_instantly_during_timeout_is_adopted(self):
+        ex = FakeExchange()
+        ex.auto_fill = True                      # fills before we hear back
+        ex.fail_next_place_after_landing = True  # ...and the response times out
+        md, engine = make(ex)
+        r = engine.execute_trade(PID, D('100'), SPEC)
+        self.assertTrue(r.success)
+        self.assertEqual(len(ex.placed), 1, "an instantly-filled order must not be placed again")
+
+    def test_unknown_placement_outcome_stops_instead_of_retrying(self):
+        ex = FakeExchange()
+        ex.fail_next_place_after_landing = True
+        def lookup_fails(*a, **k):
+            raise ConnectionError("network down")
+        ex.list_orders = lookup_fails
+        md, engine = make(ex)
+        r = engine.execute_trade(PID, D('100'), SPEC)
+        self.assertFalse(r.success)
+        self.assertIn("placement outcome unknown", r.error_message)
+        self.assertEqual(len(ex.placed), 1)
+
+    def test_unconfirmed_cancel_does_not_place_a_second_order(self):
+        ex = FakeExchange()
+        md, engine = make(ex)
+        ex.cancel_orders = lambda order_ids: None          # cancel silently does nothing
+        t, out = run_in_thread(engine)
+        self.assertTrue(wait_for(lambda: ex.placed))
+        set_book(md, '100.15', '100.20')                   # outbid -> tries to reprice
+        t.join(15)
+        self.assertEqual(len(ex.placed), 1, "must not re-place while the old order may be live")
+        self.assertIn("could not confirm", out['r'].error_message)
+        self.assertIn("may still be open", out['r'].error_message)
+
+
 class RejectionTests(unittest.TestCase):
 
     def reject_with(self, ex, error):

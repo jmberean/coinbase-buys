@@ -64,12 +64,12 @@ class FakeRestClient:
                 self.orders[oid]['status'] = 'CANCELLED'
         return SimpleNamespace(results=[])
 
-    def list_orders(self, product_ids, order_status, limit, cursor):
+    def list_orders(self, product_ids, order_status=None, limit=None, cursor=None):
         orders = [SimpleNamespace(order_id=o['order_id'], client_order_id=o['client_order_id'],
                                   status=o['status'], filled_size=str(o['filled_size']),
                                   filled_value=str(o['filled_value']))
                   for o in self.orders.values()
-                  if o['status'] == 'OPEN' and o['product_id'] in product_ids]
+                  if (not order_status or o['status'] in order_status) and o['product_id'] in product_ids]
         return SimpleNamespace(orders=orders, has_next=False, cursor=None)
 
     # ---- account / market
