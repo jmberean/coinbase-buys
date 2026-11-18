@@ -150,6 +150,40 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(ex.orders[ex.placed[0]]['status'], 'CANCELLED')
 
 
+class RejectionTests(unittest.TestCase):
+
+    def reject_with(self, ex, error):
+        from types import SimpleNamespace
+        def place(**kw):
+            ex.placed.append('rejected')
+            return SimpleNamespace(success=False, error_response={'error': error})
+        ex.limit_order_gtc_buy = place
+
+    def test_post_only_rejections_retry_then_trip_breaker(self):
+        ex = FakeExchange()
+        self.reject_with(ex, 'INVALID_LIMIT_PRICE_POST_ONLY')
+        md, engine = make(ex)
+        r = engine.execute_trade(PID, D('100'), SPEC)
+        self.assertFalse(r.success)
+        self.assertIn('post-only rejections', r.error_message)
+        self.assertEqual(len(ex.placed), engine.breakers.max_post_only_failures)
+
+    def test_insufficient_funds_stops_immediately(self):
+        ex = FakeExchange()
+        self.reject_with(ex, 'INSUFFICIENT_FUND')
+        md, engine = make(ex)
+        r = engine.execute_trade(PID, D('100'), SPEC)
+        self.assertIn('insufficient funds', r.error_message)
+        self.assertEqual(len(ex.placed), 1)
+
+    def test_remainder_below_minimum_stops_without_placing(self):
+        ex = FakeExchange()
+        md, engine = make(ex)
+        r = engine.execute_trade(PID, D('0.50'), SPEC)
+        self.assertIn('below exchange minimum', r.error_message)
+        self.assertEqual(ex.placed, [])
+
+
 class UnitTests(unittest.TestCase):
 
     def test_size_rounds_down(self):

@@ -103,6 +103,17 @@ class OrderClient:
             logger.warning(f"⚠️ Cancel failed for {order_ids}: {e}")
             return False
 
+    def cancel_and_settle(self, order_id: str, timeout: float = 5.0) -> None:
+        """Cancel an order and wait until its final fill is known."""
+        self.cancel([order_id])
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            f = self.refresh_order(order_id)
+            if f and f.status in TERMINAL_STATUSES:
+                return
+            time.sleep(0.25)
+        logger.warning(f"    ⚠️ Order {order_id} not confirmed terminal after cancel")
+
     def refresh_order(self, order_id: str) -> Optional[OrderFill]:
         """Fetch an order via REST and merge it into the order store."""
         try:
@@ -115,8 +126,210 @@ class OrderClient:
         return self.market_data.orders.update(order_id, snap.status, snap.filled_size, snap.filled_value)
 
 
+class StopBuying(Exception):
+    """Raised inside a BuyJob to end it; carries the human-readable reason."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+class BuyJob:
+    """
+    Buys one product with post-only orders until the target is reached or a
+    limit is hit. At most one order rests at a time.
+    """
+
+    def __init__(self, engine: "TradingEngine", product_id: str, target: Decimal, spec: ProductSpec):
+        self.product_id = product_id
+        self.target = target
+        self.spec = spec
+        self.config = engine.config
+        self.breakers = engine.breakers
+        self.stop_event = engine.stop_event
+        self.pricing_strategy = engine.pricing_strategy
+        self.market_data = engine.market_data
+        self.orders = engine.orders
+
+        self.start = 0.0
+        self.order_ids: list[str] = []
+        self.current: Optional[str] = None
+        self.current_price: Optional[Decimal] = None
+        self.placed_at = 0.0
+        self.last_rest_poll = 0.0
+        self.attempts = 0
+        self.reprices = 0
+        self.post_only_failures = 0
+        self.order_failures = 0
+
+    # ------------------------------------------------------------------ driver
+
+    def run(self) -> TradeResult:
+        logger.info(f"⚡ {self.product_id}: buying ${self.target} (post-only)")
+        self.start = time.time()
+        stop_reason: Optional[str] = None
+        try:
+            while not self._target_reached():
+                self._check_limits()
+                if self.current:
+                    self._manage_resting_order()
+                else:
+                    self._place_next_order()
+        except StopBuying as stop:
+            stop_reason = stop.reason
+        return self._finish(stop_reason)
+
+    # ------------------------------------------------------------------ steps
+
+    def _check_limits(self) -> None:
+        if self.stop_event.is_set():
+            raise StopBuying("shutdown requested")
+        if time.time() - self.start >= self.config.max_chase_time:
+            raise StopBuying(f"time limit ({self.config.max_chase_time:g}s)")
+
+    def _manage_resting_order(self) -> None:
+        """Watch the resting order: clear it when done, reprice it when outbid."""
+        state = self._order_state(self.current)
+        if state and state.status in TERMINAL_STATUSES:
+            if state.status != 'FILLED':
+                logger.warning(f"    ⚠️ Order {state.status}; re-placing remainder")
+            self.current = None
+            return
+
+        bid, _, ok = self.market_data.get_market_data(self.product_id)
+        outbid = ok and self.current_price is not None and bid > self.current_price
+        if outbid and time.time() - self.placed_at >= self.config.min_reprice_interval:
+            if self.reprices >= self.config.max_reprices:
+                raise StopBuying(f"max reprices ({self.config.max_reprices})")
+            logger.info(f"    🏃 Outbid ({self.current_price} < bid {bid}); repricing")
+            self.orders.cancel_and_settle(self.current)
+            self.current = None
+            self.reprices += 1
+            return
+
+        self.market_data.wait_for_update(self.product_id, self.config.loop_interval)
+
+    def _place_next_order(self) -> None:
+        """Place one post-only order for the remaining budget."""
+        bid, ask, ok = self.market_data.get_market_data(self.product_id)
+        if not ok:
+            self.market_data.wait_for_update(self.product_id, 0.5)
+            return
+
+        priced = self.pricing_strategy.calculate(bid, ask, self.spec.price_increment)
+        if not priced:
+            raise StopBuying("no valid maker price")
+        limit_price, strategy = priced
+
+        remaining = self._remaining_quote()
+        base_size = size_for_quote(remaining, limit_price, self.spec.base_increment)
+        order_quote = base_size * limit_price
+        valid, issues = validate_order_size(self.product_id, order_quote, base_size, self.spec)
+        if not valid:
+            raise StopBuying("remaining amount below exchange minimum: " + "; ".join(issues))
+
+        self.attempts += 1
+        logger.info(
+            f"    ⚡ #{self.attempts} {self.product_id}: {base_size} @ {limit_price} "
+            f"(${order_quote:.2f} of ${remaining:.2f} left) bid={bid} ask={ask} [{strategy}]"
+        )
+        result = self.orders.place_post_only_buy(
+            self.product_id, base_size, limit_price, self.orders.new_client_order_id()
+        )
+        if result.success:
+            self._on_placed(result.order_id, limit_price)
+        else:
+            self._on_rejected(result.error or 'Unknown error')
+
+    def _on_placed(self, order_id: str, limit_price: Decimal) -> None:
+        self.current = order_id
+        self.current_price = limit_price
+        self.placed_at = time.time()
+        self.order_ids.append(order_id)
+        self.market_data.orders.update(order_id, None, None, None)
+        self.post_only_failures = self.order_failures = 0
+
+    def _on_rejected(self, err: str) -> None:
+        if 'POST_ONLY' in err or 'post only' in err.lower():
+            # Book moved between read and placement; retry with fresh data
+            self.post_only_failures += 1
+            if self.post_only_failures >= self.breakers.max_post_only_failures:
+                raise StopBuying(f"{self.post_only_failures} consecutive post-only rejections")
+            self.market_data.wait_for_update(self.product_id, 0.2)
+            return
+
+        logger.warning(f"    ❌ Order rejected: {err}")
+        if 'INSUFFICIENT_FUND' in err:
+            raise StopBuying("insufficient funds")
+        self.order_failures += 1
+        if self.order_failures >= self.breakers.max_order_failures:
+            raise StopBuying(f"{self.order_failures} consecutive order failures")
+        self.stop_event.wait(min(2 ** self.order_failures * 0.25, 5))
+
+    def _finish(self, stop_reason: Optional[str]) -> TradeResult:
+        """Cancel anything still resting, settle final fills, and report."""
+        if self.current:
+            self.orders.cancel_and_settle(self.current)
+
+        filled_size, filled_value = self._filled()
+        completion = self._completion()
+        success = completion >= self.config.completion_threshold_percentage
+        elapsed = time.time() - self.start
+
+        if success:
+            logger.info(f"    🎯 {self.product_id} done: ${filled_value:.2f} ({completion:.1f}%) in {elapsed:.1f}s")
+        else:
+            logger.warning(
+                f"    ⏰ {self.product_id} stopped ({stop_reason}): ${filled_value:.2f} ({completion:.1f}%)"
+            )
+
+        return TradeResult(
+            product_id=self.product_id,
+            success=success,
+            quote_amount=self.target,
+            filled_size=filled_size,
+            filled_value=filled_value,
+            execution_time=elapsed,
+            attempts=self.attempts,
+            completion_percentage=completion,
+            error_message=None if success else f"{stop_reason}; {completion:.1f}% filled",
+        )
+
+    # ------------------------------------------------------------------ helpers
+
+    def _order_state(self, order_id: str) -> Optional[OrderFill]:
+        """Latest order state; polls REST if the WebSocket has been quiet on it."""
+        state = self.market_data.orders.get(order_id)
+        now = time.time()
+        poll = self.config.order_poll_interval
+        ws_quiet = state is None or now - state.updated_at > poll
+        if ws_quiet and now - self.last_rest_poll > poll:
+            self.last_rest_poll = now
+            state = self.orders.refresh_order(order_id)
+        return state
+
+    def _filled(self) -> tuple[Decimal, Decimal]:
+        size = value = Decimal('0')
+        for oid in self.order_ids:
+            f = self.market_data.orders.get(oid)
+            if f:
+                size += f.filled_size
+                value += f.filled_value
+        return size, value
+
+    def _completion(self) -> Decimal:
+        return self._filled()[1] / self.target * HUNDRED if self.target else Decimal('0')
+
+    def _target_reached(self) -> bool:
+        return self._completion() >= self.config.completion_threshold_percentage
+
+    def _remaining_quote(self) -> Decimal:
+        inc = self.spec.quote_increment
+        return ((self.target - self._filled()[1]) / inc).to_integral_value(ROUND_DOWN) * inc
+
+
 class TradingEngine:
-    """Executes post-only buys, one product per thread."""
+    """Shared state for a run; creates one BuyJob per product."""
 
     def __init__(
         self,
@@ -138,174 +351,8 @@ class TradingEngine:
         self.run_prefix = f"cbb-{uuid.uuid4().hex[:8]}"
         self.orders = OrderClient(exchange, market_data, self.run_prefix)
 
-    # ------------------------------------------------------------------ helpers
-
-    def _filled(self, order_ids: list[str]) -> tuple[Decimal, Decimal]:
-        size = value = Decimal('0')
-        for oid in order_ids:
-            f = self.market_data.orders.get(oid)
-            if f:
-                size += f.filled_size
-                value += f.filled_value
-        return size, value
-
-    def _cancel_and_settle(self, order_id: str) -> None:
-        """Cancel an order and wait until its final fill is known."""
-        self.orders.cancel([order_id])
-        deadline = time.time() + 5
-        while time.time() < deadline:
-            f = self.orders.refresh_order(order_id)
-            if f and f.status in TERMINAL_STATUSES:
-                return
-            time.sleep(0.25)
-        logger.warning(f"    ⚠️ Order {order_id} not confirmed terminal after cancel")
-
-    # ------------------------------------------------------------------ main loop
-
     def execute_trade(self, product_id: str, quote_amount: Decimal, spec: ProductSpec) -> TradeResult:
-        logger.info(f"⚡ {product_id}: buying ${quote_amount} (post-only)")
-        start = time.time()
-        target = Decimal(quote_amount)
-        quote_inc = spec.quote_increment
-
-        my_orders: list[str] = []
-        current: Optional[str] = None
-        current_price: Optional[Decimal] = None
-        placed_at = 0.0
-        last_rest_poll = 0.0
-        attempts = reprices = 0
-        post_only_failures = order_failures = 0
-        stop_reason: Optional[str] = None
-
-        def done_pct() -> Decimal:
-            return self._filled(my_orders)[1] / target * HUNDRED
-
-        while True:
-            if self.stop_event.is_set():
-                stop_reason = "shutdown requested"
-                break
-            if time.time() - start >= self.config.max_chase_time:
-                stop_reason = f"time limit ({self.config.max_chase_time:g}s)"
-                break
-            if done_pct() >= self.config.completion_threshold_percentage:
-                break
-
-            # ---- manage the resting order
-            if current:
-                state = self.market_data.orders.get(current)
-                now = time.time()
-                if (state is None or now - state.updated_at > self.config.order_poll_interval) \
-                        and now - last_rest_poll > self.config.order_poll_interval:
-                    state = self.orders.refresh_order(current)
-                    last_rest_poll = now
-
-                if state and state.status in TERMINAL_STATUSES:
-                    if state.status != 'FILLED':
-                        logger.warning(f"    ⚠️ Order {state.status}; re-placing remainder")
-                    current = None
-                    continue
-
-                bid, ask, ok = self.market_data.get_market_data(product_id)
-                outbid = ok and current_price is not None and bid > current_price
-                if outbid and now - placed_at >= self.config.min_reprice_interval:
-                    if reprices >= self.config.max_reprices:
-                        stop_reason = f"max reprices ({self.config.max_reprices})"
-                        break
-                    logger.info(f"    🏃 Outbid ({current_price} < bid {bid}); repricing")
-                    self._cancel_and_settle(current)
-                    current = None
-                    reprices += 1
-                    continue
-
-                self.market_data.wait_for_update(product_id, self.config.loop_interval)
-                continue
-
-            # ---- no resting order: place one for the remaining budget
-            bid, ask, ok = self.market_data.get_market_data(product_id)
-            if not ok:
-                self.market_data.wait_for_update(product_id, 0.5)
-                continue
-
-            priced = self.pricing_strategy.calculate(bid, ask, spec.price_increment)
-            if not priced:
-                stop_reason = "no valid maker price"
-                break
-            limit_price, strategy = priced
-
-            _, filled_value = self._filled(my_orders)
-            remaining = ((target - filled_value) / quote_inc).to_integral_value(ROUND_DOWN) * quote_inc
-            base_size = size_for_quote(remaining, limit_price, spec.base_increment)
-            order_quote = base_size * limit_price
-
-            valid, issues = validate_order_size(product_id, order_quote, base_size, spec)
-            if not valid:
-                stop_reason = "remaining amount below exchange minimum: " + "; ".join(issues)
-                break
-
-            attempts += 1
-            logger.info(
-                f"    ⚡ #{attempts} {product_id}: {base_size} @ {limit_price} "
-                f"(${order_quote:.2f} of ${remaining:.2f} left) bid={bid} ask={ask} [{strategy}]"
-            )
-            client_id = self.orders.new_client_order_id()
-            result = self.orders.place_post_only_buy(product_id, base_size, limit_price, client_id)
-
-            if result.success:
-                current = result.order_id
-                current_price = limit_price
-                placed_at = time.time()
-                my_orders.append(current)
-                self.market_data.orders.update(current, None, None, None)
-                post_only_failures = order_failures = 0
-                continue
-
-            err = result.error or 'Unknown error'
-            if 'POST_ONLY' in err or 'post only' in err.lower():
-                # Book moved between read and placement; just retry with fresh data
-                post_only_failures += 1
-                if post_only_failures >= self.breakers.max_post_only_failures:
-                    stop_reason = f"{post_only_failures} consecutive post-only rejections"
-                    break
-                self.market_data.wait_for_update(product_id, 0.2)
-                continue
-
-            logger.warning(f"    ❌ Order rejected: {err}")
-            if 'INSUFFICIENT_FUND' in err:
-                stop_reason = "insufficient funds"
-                break
-            order_failures += 1
-            if order_failures >= self.breakers.max_order_failures:
-                stop_reason = f"{order_failures} consecutive order failures"
-                break
-            self.stop_event.wait(min(2 ** order_failures * 0.25, 5))
-
-        # ---- wrap up: cancel anything still resting and settle final fills
-        if current:
-            self._cancel_and_settle(current)
-
-        filled_size, filled_value = self._filled(my_orders)
-        completion = filled_value / target * HUNDRED if target else Decimal('0')
-        success = completion >= self.config.completion_threshold_percentage
-        elapsed = time.time() - start
-
-        if success:
-            logger.info(f"    🎯 {product_id} done: ${filled_value:.2f} ({completion:.1f}%) in {elapsed:.1f}s")
-        else:
-            logger.warning(
-                f"    ⏰ {product_id} stopped ({stop_reason}): ${filled_value:.2f} ({completion:.1f}%)"
-            )
-
-        return TradeResult(
-            product_id=product_id,
-            success=success,
-            quote_amount=target,
-            filled_size=filled_size,
-            filled_value=filled_value,
-            execution_time=elapsed,
-            attempts=attempts,
-            completion_percentage=completion,
-            error_message=None if success else f"{stop_reason}; {completion:.1f}% filled",
-        )
+        return BuyJob(self, product_id, Decimal(quote_amount), spec).run()
 
     # ------------------------------------------------------------------ cleanup
 

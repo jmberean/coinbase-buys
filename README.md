@@ -287,9 +287,10 @@ coinbase-buys/
 │   └── config.yaml             # Trading settings (EDIT THIS)
 │
 ├── core/                        # Core trading logic
+│   ├── exchange.py             # Coinbase REST adapter + dry-run SimulatedExchange
 │   ├── products.py             # Live product specs (typed, Decimal)
 │   ├── market_data.py          # WebSocket order books, order updates, watchdog
-│   └── order_manager.py        # Order placement, fill accounting, execution
+│   └── order_manager.py        # BuyJob (per-product buy loop), order client, engine
 │
 ├── strategies/                  # Pricing strategies
 │   └── limit_price.py          # Limit price calculation
@@ -302,7 +303,8 @@ coinbase-buys/
 │   └── types.py                # TypedDicts and dataclasses
 │
 ├── tests/                       # Offline tests (fake exchange, no network)
-│   └── test_engine.py
+│   ├── fakes.py                # Fake Coinbase REST client
+│   └── test_*.py               # engine, exchange, market data, config, end-to-end
 │
 ├── data/coinbase_product_specs.json # Fallback product specs
 ├── .env                        # API credentials (CREATE THIS)
@@ -336,8 +338,9 @@ coinbase-buys/
 .venv/bin/python -m unittest discover -s tests -t . -v
 ```
 
-These run the trading engine against a fake exchange: partial fills, repricing, fills racing a
-cancel, ambiguous placement errors, cleanup, rounding, and secret redaction.
+These run against a fake exchange (no network): the buy loop (partial fills, repricing, fills racing a
+cancel, ambiguous placement, rejections, cleanup), WebSocket parsing, the exchange adapter, config
+loading, secret redaction, and a full `main()` run.
 
 ### 1. Dry-Run Mode
 
