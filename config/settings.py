@@ -1,12 +1,14 @@
 """
 Configuration loader for the trading bot.
 
-Loads settings from YAML files and environment variables.
+Loads settings from YAML files and the .env file.
 """
 
 import logging
+import os
+import stat
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Tuple
 
 import yaml
 from dotenv import dotenv_values
@@ -31,217 +33,162 @@ logger = logging.getLogger(__name__)
 
 class ConfigurationError(Exception):
     """Raised when configuration is invalid."""
-    pass
 
 
-def load_portfolio_config(portfolio_path: Path = Path("config/portfolio.yaml")) -> PortfolioConfig:
-    """
-    Load portfolio configuration from YAML file.
+def _to_decimal(value, name: str) -> Decimal:
+    try:
+        # str() first so YAML floats like 0.33 become Decimal('0.33'), not binary noise
+        return Decimal(str(value))
+    except (InvalidOperation, ValueError) as e:
+        raise ConfigurationError(f"{name} is not a valid number: {value!r}") from e
 
-    Args:
-        portfolio_path: Path to portfolio.yaml
 
-    Returns:
-        PortfolioConfig instance
-
-    Raises:
-        ConfigurationError: If configuration is invalid
-    """
-    if not portfolio_path.exists():
-        raise ConfigurationError(f"Portfolio config not found: {portfolio_path}")
-
-    with open(portfolio_path, 'r') as f:
+def _load_yaml(path: Path) -> dict:
+    if not path.exists():
+        raise ConfigurationError(f"Config file not found: {path}")
+    with open(path, 'r') as f:
         data = yaml.safe_load(f)
+    if not data:
+        raise ConfigurationError(f"Config file is empty: {path}")
+    return data
 
-    if not data or 'portfolio' not in data:
+
+def load_portfolio_config(
+    portfolio_path: Path = Path("config/portfolio.yaml"),
+    tolerance: float = 0.01,
+) -> PortfolioConfig:
+    """Load and validate portfolio allocation."""
+    data = _load_yaml(portfolio_path)
+    if 'portfolio' not in data or not isinstance(data['portfolio'], dict):
         raise ConfigurationError("Portfolio config missing 'portfolio' section")
 
-    allocation = data['portfolio']
-    total_investment = data.get('total_investment', 100.0)
+    allocation = {
+        str(pid): _to_decimal(pct, f"allocation for {pid}")
+        for pid, pct in data['portfolio'].items()
+    }
+    total_investment = _to_decimal(data.get('total_investment', 100), 'total_investment')
 
-    # Validate allocation
-    valid, issues = validate_portfolio_allocation(allocation)
+    valid, issues = validate_portfolio_allocation(allocation, Decimal(str(tolerance)))
     if not valid:
-        error_msg = "Portfolio allocation validation failed:\n" + "\n".join(f"  - {issue}" for issue in issues)
-        raise ConfigurationError(error_msg)
+        raise ConfigurationError(
+            "Portfolio allocation validation failed:\n" + "\n".join(f"  - {i}" for i in issues)
+        )
 
-    # Validate investment amounts
     valid, issues = validate_investment_amount(total_investment, allocation)
     if not valid:
-        error_msg = "Investment amount validation failed:\n" + "\n".join(f"  - {issue}" for issue in issues)
-        raise ConfigurationError(error_msg)
+        raise ConfigurationError(
+            "Investment amount validation failed:\n" + "\n".join(f"  - {i}" for i in issues)
+        )
 
-    logger.info(f"✅ Loaded portfolio: {len(allocation)} products, ${total_investment:.2f} total")
-
-    return PortfolioConfig(
-        allocation=allocation,
-        total_investment=total_investment
-    )
+    return PortfolioConfig(allocation=allocation, total_investment=total_investment)
 
 
-def load_trading_config(config_path: Path = Path("config/config.yaml")) -> Tuple[
-    TradingConfig,
-    CircuitBreakerConfig,
-    WebSocketConfig,
-    LoggingConfig,
-    SafetyConfig
-]:
-    """
-    Load trading configuration from YAML file.
+def load_trading_config(config_path: Path = Path("config/config.yaml")) -> dict:
+    """Load trading configuration from YAML."""
+    data = _load_yaml(config_path)
 
-    Args:
-        config_path: Path to config.yaml
-
-    Returns:
-        Tuple of configuration objects
-
-    Raises:
-        ConfigurationError: If configuration is invalid
-    """
-    if not config_path.exists():
-        raise ConfigurationError(f"Config file not found: {config_path}")
-
-    with open(config_path, 'r') as f:
-        data = yaml.safe_load(f)
-
-    if not data:
-        raise ConfigurationError("Config file is empty")
-
-    # Trading config
-    trading_data = data.get('trading', {})
+    t = data.get('trading', {}) or {}
     trading_config = TradingConfig(
-        max_chase_time=trading_data.get('max_chase_time', 300),
-        max_chase_attempts=trading_data.get('max_chase_attempts', 8),
-        min_api_interval=trading_data.get('min_api_interval', 0.5),
-        min_order_wait_time=trading_data.get('min_order_wait_time', 2.0),
-        min_chase_wait_time=trading_data.get('min_chase_wait_time', 5.0),
-        chase_threshold_multiplier=trading_data.get('chase_threshold_multiplier', 10),
-        completion_threshold_percentage=trading_data.get('completion_threshold_percentage', 95.0),
+        max_chase_time=float(t.get('max_chase_time', 300)),
+        max_reprices=int(t.get('max_reprices', 50)),
+        min_api_interval=float(t.get('min_api_interval', 0.05)),
+        loop_interval=float(t.get('loop_interval', 0.1)),
+        min_reprice_interval=float(t.get('min_reprice_interval', 1.0)),
+        order_poll_interval=float(t.get('order_poll_interval', 2.0)),
+        completion_threshold_percentage=_to_decimal(
+            t.get('completion_threshold_percentage', 99.0), 'completion_threshold_percentage'
+        ),
+        max_concurrent_products=max(1, int(t.get('max_concurrent_products', 10))),
     )
 
-    # Circuit breaker config
-    breaker_data = data.get('circuit_breakers', {})
+    b = data.get('circuit_breakers', {}) or {}
     circuit_breaker_config = CircuitBreakerConfig(
-        max_post_only_failures=breaker_data.get('max_post_only_failures', 10),
-        max_precision_failures=breaker_data.get('max_precision_failures', 3),
+        max_post_only_failures=int(b.get('max_post_only_failures', 20)),
+        max_order_failures=int(b.get('max_order_failures', 5)),
     )
 
-    # WebSocket config
-    ws_data = data.get('websocket', {})
+    w = data.get('websocket', {}) or {}
     websocket_config = WebSocketConfig(
-        connection_timeout=ws_data.get('connection_timeout', 15),
-        data_freshness_timeout=ws_data.get('data_freshness_timeout', 5),
-        enable_reconnection=ws_data.get('enable_reconnection', True),
-        max_reconnection_attempts=ws_data.get('max_reconnection_attempts', 5),
-        reconnection_delay=ws_data.get('reconnection_delay', 3),
-        reconnection_backoff_multiplier=ws_data.get('reconnection_backoff_multiplier', 2),
+        connection_timeout=float(w.get('connection_timeout', 15)),
+        data_freshness_timeout=float(w.get('data_freshness_timeout', 5)),
+        stale_reconnect_timeout=float(w.get('stale_reconnect_timeout', 15)),
     )
 
-    # Logging config
-    log_data = data.get('logging', {})
+    lg = data.get('logging', {}) or {}
     logging_config = LoggingConfig(
-        level=log_data.get('level', 'INFO'),
-        log_directory=log_data.get('log_directory', 'logs'),
-        console_output=log_data.get('console_output', True),
-        max_log_files=log_data.get('max_log_files', 30),
+        level=str(lg.get('level', 'INFO')),
+        log_directory=str(lg.get('log_directory', 'logs')),
+        console_output=bool(lg.get('console_output', True)),
+        max_log_files=int(lg.get('max_log_files', 30)),
     )
 
-    # Safety config
-    safety_data = data.get('safety', {})
+    s = data.get('safety', {}) or {}
     safety_config = SafetyConfig(
-        dry_run=safety_data.get('dry_run', False),
-        validate_allocation=safety_data.get('validate_allocation', True),
-        allocation_tolerance=safety_data.get('allocation_tolerance', 0.01),
-        enable_health_checks=safety_data.get('enable_health_checks', True),
+        dry_run=bool(s.get('dry_run', False)),
+        allocation_tolerance=float(s.get('allocation_tolerance', 0.01)),
+        enable_health_checks=bool(s.get('enable_health_checks', True)),
     )
 
-    logger.info("✅ Loaded trading configuration")
+    return {
+        'trading': trading_config,
+        'circuit_breaker': circuit_breaker_config,
+        'websocket': websocket_config,
+        'logging': logging_config,
+        'safety': safety_config,
+    }
 
-    return (
-        trading_config,
-        circuit_breaker_config,
-        websocket_config,
-        logging_config,
-        safety_config
-    )
+
+def check_env_file_permissions(env_path: Path) -> list[str]:
+    """Return warnings if the .env file is readable by group/others."""
+    warnings: list[str] = []
+    if os.name != 'posix':
+        return warnings
+    mode = env_path.stat().st_mode
+    if mode & (stat.S_IRWXG | stat.S_IRWXO):
+        warnings.append(
+            f"{env_path} is accessible by other users (mode {stat.filemode(mode)}). "
+            f"Run: chmod 600 {env_path}"
+        )
+    return warnings
 
 
 def load_api_config(env_path: Path = Path(".env")) -> APIConfig:
-    """
-    Load API credentials from .env file.
-
-    Args:
-        env_path: Path to .env file
-
-    Returns:
-        APIConfig instance
-
-    Raises:
-        ConfigurationError: If credentials are invalid
-    """
+    """Load API credentials from the .env file (not from the process environment)."""
     if not env_path.exists():
         raise ConfigurationError(
             f".env file not found at {env_path}\n"
-            "Please create a .env file with your Coinbase API credentials.\n"
-            "See .env.example for template."
+            "Create one with your Coinbase API credentials (see .env.example)."
         )
 
-    config = dotenv_values(str(env_path))
+    values = dotenv_values(str(env_path))
+    api_key = values.get("COINBASE_API_KEY")
+    api_secret = values.get("COINBASE_API_SECRET")
 
-    api_key = config.get("COINBASE_API_KEY")
-    api_secret = config.get("COINBASE_API_SECRET")
-
-    # Validate credentials
     valid, issues = validate_api_credentials(api_key, api_secret)
     if not valid:
-        error_msg = "API credentials validation failed:\n" + "\n".join(f"  - {issue}" for issue in issues)
-        raise ConfigurationError(error_msg)
+        raise ConfigurationError(
+            "API credentials validation failed:\n" + "\n".join(f"  - {i}" for i in issues)
+        )
 
-    logger.info("✅ Loaded API credentials")
-
-    return APIConfig(
-        api_key=api_key or "",  # Should never be empty due to validation
-        api_secret=api_secret or ""
-    )
+    # PEM secrets stored on one line in .env use literal "\n"
+    secret = (api_secret or "").strip().replace("\\n", "\n")
+    return APIConfig(api_key=(api_key or "").strip(), api_secret=secret)
 
 
-def load_all_config() -> dict:
-    """
-    Load all configuration.
-
-    Returns:
-        Dictionary containing all configuration objects
-
-    Raises:
-        ConfigurationError: If any configuration is invalid
-    """
+def load_all_config(env_path: Path = Path(".env")) -> dict:
+    """Load all configuration. Raises ConfigurationError on any problem."""
     try:
-        # Load API config
-        api_config = load_api_config()
-
-        # Load portfolio config
-        portfolio_config = load_portfolio_config()
-
-        # Load trading config
-        (
-            trading_config,
-            circuit_breaker_config,
-            websocket_config,
-            logging_config,
-            safety_config
-        ) = load_trading_config()
-
-        return {
-            'api': api_config,
-            'portfolio': portfolio_config,
-            'trading': trading_config,
-            'circuit_breaker': circuit_breaker_config,
-            'websocket': websocket_config,
-            'logging': logging_config,
-            'safety': safety_config,
+        trading = load_trading_config()
+        config = {
+            'api': load_api_config(env_path),
+            'portfolio': load_portfolio_config(
+                tolerance=trading['safety'].allocation_tolerance
+            ),
+            'env_warnings': check_env_file_permissions(env_path),
         }
-
+        config.update(trading)
+        return config
     except ConfigurationError:
         raise
     except Exception as e:
-        raise ConfigurationError(f"Failed to load configuration: {e}")
+        raise ConfigurationError(f"Failed to load configuration: {type(e).__name__}: {e}") from e

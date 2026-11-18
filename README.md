@@ -12,18 +12,26 @@ This is a completely refactored version with:
 - ✅ **Better testing** - Type hints, validation, structured logging
 - ✅ **Improved maintainability** - Each file has single responsibility
 
-See [MIGRATION.md](MIGRATION.md) for migration guide from v1.0.
+
 
 ---
 
 ## 🚀 Features
 
 ### Core Trading Features
-- **Real-time WebSocket Data**: Live market data streaming with automatic reconnection
-- **Post-Only Orders**: All orders use maker fees (lower costs) with intelligent limit pricing
-- **Smart Price Chasing**: Automatically adjusts orders when market moves significantly
+- **Concurrent Buys**: Every product in the portfolio is bought at the same time
+- **Post-Only Orders Only**: Every order is a maker order (lower fees) - there is no taker fallback
+- **Top-of-Book Pricing**: Orders are placed one tick below the ask (the most aggressive maker price)
+- **Reprice Only When Outbid**: A resting order keeps its queue position; it is only cancelled and
+  re-placed when someone posts a higher bid. Partial fills keep working instead of being cancelled
+- **Live Order Books**: WebSocket `level2` channel keeps an accurate best bid/ask at all times
+- **Instant Fill Detection**: WebSocket `user` channel reports fills as they happen (REST polling is
+  only a fallback)
+- **Exact Fill Accounting**: Fills are tracked per order as cumulative totals, so a fill can never be
+  counted twice, and fills that race a cancel are confirmed before the next order is sized
+- **Live Product Specs**: Increments and min/max sizes fetched from Coinbase at startup
+  (`data/coinbase_product_specs.json` is only a fallback)
 - **Portfolio Allocation**: Distribute investments across cryptocurrencies via YAML config
-- **Asset-Specific Precision**: Loads precision from product specs (no more hardcoded values!)
 
 ### Safety & Reliability
 - **🆕 Dry-Run Mode**: Test without placing real orders
@@ -47,7 +55,7 @@ See [MIGRATION.md](MIGRATION.md) for migration guide from v1.0.
 
 ## 📋 Prerequisites
 
-- Python 3.7+ (3.10+ recommended for best type hint support)
+- Python 3.10+
 - Active Coinbase Advanced account with API access
 - Sufficient USD balance (minimum $1 per asset)
 
@@ -65,13 +73,22 @@ cd coinbase-buys
 ### 2. Install Dependencies
 
 ```bash
-pip install -r requirements.txt
+python3 -m venv .venv
+.venv/bin/pip install --require-hashes -r requirements.txt
 ```
 
-Dependencies:
+`requirements.txt` is a lock file with exact versions and hashes for every package, generated
+from `requirements.in`:
 - `coinbase-advanced-py` - Official Coinbase SDK
-- `python-dotenv` - Environment variable management
+- `python-dotenv` - `.env` file loading
 - `PyYAML` - Configuration file parsing
+
+To upgrade, edit `requirements.in` and regenerate:
+
+```bash
+.venv/bin/pip install pip-tools
+.venv/bin/pip-compile --generate-hashes --strip-extras -o requirements.txt requirements.in
+```
 
 ### 3. Set Up API Credentials
 
@@ -91,8 +108,10 @@ COINBASE_API_SECRET=your_api_secret_here
 **Get API credentials:**
 1. Log into [Coinbase Advanced](https://coinbase.com/advanced-trade)
 2. Go to Settings → API
-3. Create new API key with **View** and **Trade** permissions
-4. Copy key and secret to `.env` file
+3. Create new API key with **View** and **Trade** permissions only - **never Transfer/Withdraw**
+4. Restrict the key to your IP address, and ideally to a dedicated portfolio
+5. Copy key and secret to `.env` file (a PEM secret can be on one line with `\n` escapes, in quotes)
+6. Lock the file down: `chmod 600 .env` (the bot warns at startup if it is readable by others)
 
 ⚠️ **Important**: Never commit your `.env` file! It's already in `.gitignore`.
 
@@ -130,37 +149,39 @@ Edit `config/config.yaml`:
 
 ```yaml
 trading:
-  max_chase_time: 300           # Max seconds to chase price
-  max_chase_attempts: 8         # Max order adjustment attempts
-  min_api_interval: 0.5         # Rate limiting (seconds)
-  min_order_wait_time: 2.0      # Wait before checking order status
-  min_chase_wait_time: 5.0      # Wait before price chasing
-  chase_threshold_multiplier: 10 # Price movement to trigger chase
+  max_chase_time: 300                  # Max seconds to work each product
+  max_reprices: 50                     # Max cancel/re-place cycles (only when outbid)
+  min_api_interval: 0.05               # Min spacing between private REST calls (shared)
+  loop_interval: 0.1                   # How often each product re-checks the in-memory book
+  min_reprice_interval: 1.0            # Min time an order rests before it may be repriced
+  order_poll_interval: 2.0             # REST status poll if the WebSocket is quiet on an order
+  completion_threshold_percentage: 99.0  # % of target that must fill to count as success
+  max_concurrent_products: 10          # Products bought in parallel
 
 circuit_breakers:
-  max_post_only_failures: 10    # Stop after N post-only failures
-  max_precision_failures: 3     # Stop after N precision errors
+  max_post_only_failures: 20    # Consecutive post-only rejections before giving up
+  max_order_failures: 5         # Consecutive other placement failures before giving up
 
 websocket:
-  connection_timeout: 15        # WebSocket connection timeout
-  data_freshness_timeout: 5     # Max age of WebSocket data (seconds)
-  enable_reconnection: true     # Auto-reconnect on disconnect
-  max_reconnection_attempts: 5  # Max reconnection tries
-  reconnection_delay: 3         # Initial reconnection delay
-  reconnection_backoff_multiplier: 2  # Exponential backoff
+  connection_timeout: 15        # Wait for initial order books at startup
+  data_freshness_timeout: 5     # Max age of book data before REST fallback
+  stale_reconnect_timeout: 15   # Reconnect if no message (incl. heartbeats) for this long
 
 logging:
   level: INFO                   # DEBUG, INFO, WARNING, ERROR, CRITICAL
-  log_directory: logs           # Log file location
+  log_directory: logs           # Log file location (created 0700, files 0600)
   console_output: true          # Print to console
-  max_log_files: 30            # Keep last N log files (0 = unlimited)
+  max_log_files: 30             # Keep last N log files (0 = unlimited)
 
 safety:
-  dry_run: false               # 🧪 Set true to test without real orders!
-  validate_allocation: true     # Validate portfolio sums to 1.0
-  allocation_tolerance: 0.01    # Tolerance for allocation (1%)
-  enable_health_checks: true    # Run pre-flight checks
+  dry_run: false                # 🧪 Set true to test without real orders!
+  allocation_tolerance: 0.01    # Portfolio must sum to 1.0 within this tolerance
+  enable_health_checks: true    # Pre-flight checks; any check that can't complete aborts
 ```
+
+> **Small orders:** Coinbase rejects orders under the product's `quote_min_size` (usually $1).
+> With post-only orders, if a partial fill leaves less than that remaining, the rest cannot be
+> bought and the product stops short of 100%. Larger per-product amounts avoid this.
 
 ---
 
@@ -266,9 +287,9 @@ coinbase-buys/
 │   └── config.yaml             # Trading settings (EDIT THIS)
 │
 ├── core/                        # Core trading logic
-│   ├── precision.py            # Precision detection & management
-│   ├── market_data.py          # WebSocket & REST market data
-│   └── order_manager.py        # Order placement & tracking
+│   ├── precision.py            # Live product specs & increments
+│   ├── market_data.py          # WebSocket order books, order updates, watchdog
+│   └── order_manager.py        # Order placement, fill accounting, execution
 │
 ├── strategies/                  # Pricing strategies
 │   └── limit_price.py          # Limit price calculation
@@ -280,12 +301,15 @@ coinbase-buys/
 ├── models/                      # Type definitions
 │   └── types.py                # TypedDicts and dataclasses
 │
-├── coinbase_product_specs.json # Product specifications
+├── tests/                       # Offline tests (fake exchange, no network)
+│   └── test_engine.py
+│
+├── data/coinbase_product_specs.json # Fallback product specs
 ├── .env                        # API credentials (CREATE THIS)
 ├── .env.example               # API credentials template
-├── requirements.txt           # Python dependencies
+├── requirements.in            # Direct dependencies
+├── requirements.txt           # Hash-pinned lock file
 ├── README.md                  # This file
-├── MIGRATION.md              # Migration guide from v1.0
 └── logs/                     # Log files (auto-created)
 ```
 
@@ -305,6 +329,15 @@ coinbase-buys/
 ---
 
 ## 🧪 Testing
+
+### 0. Offline Tests
+
+```bash
+.venv/bin/python -m unittest discover -s tests -t . -v
+```
+
+These run the trading engine against a fake exchange: partial fills, repricing, fills racing a
+cancel, ambiguous placement errors, cleanup, rounding, and secret redaction.
 
 ### 1. Dry-Run Mode
 
@@ -392,10 +425,12 @@ Plus 9 major improvements! See code review in original issue for details.
 - ✅ Enable IP whitelisting on Coinbase if possible
 
 ### Sensitive Data Handling
-The bot automatically sanitizes logs:
-- API keys → `***REDACTED***`
-- API secrets → `***REDACTED***`
-- Error messages checked for sensitive patterns
+- The exact API key and secret values are registered at startup and redacted from every log line,
+  including tracebacks and SDK log output
+- PEM private keys, JWTs, bearer tokens, CDP key names and `key=value` secrets are also redacted
+- Log directory is created `0700` and log files `0600`
+- Each run tags its orders with a `client_order_id` prefix; on exit (including Ctrl+C) only open
+  orders with that prefix are cancelled, so orders you placed by hand are never touched
 
 ---
 
@@ -417,10 +452,8 @@ The bot includes precision settings for:
 | Cardano | ADA-USD | 8 decimals | 4 decimals |
 | Dogecoin | DOGE-USD | 1 decimal | 5 decimals |
 
-**Add new cryptocurrencies:**
-1. Add entry to `coinbase_product_specs.json`
-2. Add to portfolio in `config/portfolio.yaml`
-3. Run - precision auto-detected!
+**Add new cryptocurrencies:** add the pair to `config/portfolio.yaml`. Specs are fetched live from
+Coinbase at startup; `data/coinbase_product_specs.json` is only used if that lookup fails.
 
 ---
 
@@ -440,14 +473,14 @@ The bot includes precision settings for:
 
 ### Market Conditions
 - Works best in **liquid markets** with tight spreads
-- May struggle in **extremely volatile** conditions
-- Price chasing is **limited** to prevent over-trading
-- WebSocket provides **real-time** data for optimal timing
+- In a fast-rising market a post-only buy may never fill before the time limit - by design there
+  is no taker fallback
+- Repricing only happens when outbid, and is capped by `max_reprices`
 
 ### API Limits
-- Built-in rate limiting (0.5s between calls)
-- Efficient WebSocket usage minimizes API calls
-- Handles temporary API errors gracefully
+- One shared, thread-safe rate limiter for all private REST calls (default 0.05s spacing;
+  Coinbase allows ~30 req/s)
+- Fills and prices come from the WebSocket, so REST is mostly used only to place/cancel orders
 
 ---
 
@@ -539,7 +572,21 @@ This project is for educational and personal use. Use at your own risk.
 
 ## 📝 Changelog
 
-### v2.0.0 (Current) - Refactored Release
+### v2.1.0 (Current) - Faster, accurate fills
+- Fixed double/triple counting of partial fills (could report a 40% fill as success)
+- Fills racing a cancel are confirmed before the next order is sized (no over-buying)
+- Order size rounds down (never exceeds the remaining budget)
+- Ambiguous placement errors check for the order before retrying (no orphaned duplicates);
+  shutdown cancels every open order from the run
+- All products bought concurrently
+- `level2` order book + `user` channel fills + heartbeats; watchdog reconnects a dead feed
+- Price one tick below the ask; reprice only when outbid; partial fills keep resting
+- Live product specs; Decimal money throughout
+- Fail-closed health checks with paginated balance lookup
+- Stronger secret redaction, private log files, `.env` permission check, hash-pinned dependencies
+- Offline test suite
+
+### v2.0.0 - Refactored Release
 - Complete refactor into modular architecture
 - 33 bugs fixed from code review
 - External YAML configuration
@@ -561,17 +608,10 @@ This project is for educational and personal use. Use at your own risk.
 
 ---
 
-## 📚 Additional Documentation
-
-- [MIGRATION.md](MIGRATION.md) - Migration guide from v1.0
-- [Code Review Report](CODE_REVIEW.md) - Full bug analysis (if available)
-
----
-
 ## 💡 Quick Start Checklist
 
-- [ ] Install Python 3.7+
-- [ ] Run `pip install -r requirements.txt`
+- [ ] Install Python 3.10+
+- [ ] Run `.venv/bin/pip install --require-hashes -r requirements.txt`
 - [ ] Create `.env` with API credentials
 - [ ] Edit `config/portfolio.yaml` with your allocation
 - [ ] Review `config/config.yaml` settings

@@ -1,41 +1,32 @@
 """
 Type definitions for the trading bot.
 
-Provides type hints and data structures for better code clarity and IDE support.
+All money / size values are Decimal end-to-end to avoid float rounding.
 """
 
-from typing import TypedDict, Literal, Optional
+from dataclasses import dataclass, field
 from decimal import Decimal
-from dataclasses import dataclass
+from typing import Literal, Optional, TypedDict
 
+# Terminal order states on Coinbase Advanced Trade
+TERMINAL_STATUSES = frozenset({'FILLED', 'CANCELLED', 'EXPIRED', 'FAILED'})
 
-# Type aliases for better readability
-OrderStatus = Literal['FILLED', 'OPEN', 'CANCELLED', 'EXPIRED', 'FAILED', 'UNKNOWN']
-PricingStrategy = Literal['zero-spread', 'tight-spread', 'mid-spread', 'below-ask']
+OrderStatus = Literal[
+    'PENDING', 'OPEN', 'FILLED', 'CANCELLED', 'CANCEL_QUEUED',
+    'EXPIRED', 'FAILED', 'UNKNOWN',
+]
+PricingStrategy = Literal['join-bid', 'below-ask']
 
 
 class PrecisionData(TypedDict):
-    """Precision information for a trading pair."""
-    market_increment: Decimal
-    market_precision: int
+    """Increments used to round orders for a trading pair."""
     price_increment: Decimal
-    price_precision: int
     size_increment: Decimal
-    size_precision: int
-
-
-class MarketData(TypedDict):
-    """Real-time market data for a trading pair."""
-    best_bid: Decimal
-    best_ask: Decimal
-    timestamp: float
 
 
 class ProductSpec(TypedDict):
-    """Product specification from Coinbase."""
+    """Product specification (loaded live from Coinbase, JSON file as fallback)."""
     product_id: str
-    base_currency: str
-    quote_currency: str
     status: str
     base_min_size: str
     base_max_size: str
@@ -44,44 +35,51 @@ class ProductSpec(TypedDict):
     base_increment: str
     quote_increment: str
     price_increment: str
-    current_price: Optional[str]
 
 
 class OrderResult(TypedDict):
     """Result of an order placement attempt."""
     success: bool
     order_id: Optional[str]
+    client_order_id: Optional[str]
     error_message: Optional[str]
+
+
+@dataclass
+class OrderFill:
+    """Latest known cumulative state of one order (cumulative, never a delta)."""
+    status: str = 'UNKNOWN'
+    filled_size: Decimal = Decimal('0')
+    filled_value: Decimal = Decimal('0')
+    updated_at: float = 0.0
 
 
 @dataclass
 class TradingConfig:
     """Trading configuration parameters."""
-    max_chase_time: int
-    max_chase_attempts: int
+    max_chase_time: float
+    max_reprices: int
     min_api_interval: float
-    min_order_wait_time: float
-    min_chase_wait_time: float
-    chase_threshold_multiplier: int
-    completion_threshold_percentage: float  # Minimum % filled to consider success (e.g., 95.0)
+    loop_interval: float
+    min_reprice_interval: float
+    order_poll_interval: float
+    completion_threshold_percentage: Decimal
+    max_concurrent_products: int
 
 
 @dataclass
 class CircuitBreakerConfig:
     """Circuit breaker configuration."""
     max_post_only_failures: int
-    max_precision_failures: int
+    max_order_failures: int
 
 
 @dataclass
 class WebSocketConfig:
     """WebSocket configuration."""
-    connection_timeout: int
-    data_freshness_timeout: int
-    enable_reconnection: bool
-    max_reconnection_attempts: int
-    reconnection_delay: int
-    reconnection_backoff_multiplier: int
+    connection_timeout: float
+    data_freshness_timeout: float
+    stale_reconnect_timeout: float
 
 
 @dataclass
@@ -97,7 +95,6 @@ class LoggingConfig:
 class SafetyConfig:
     """Safety and validation configuration."""
     dry_run: bool
-    validate_allocation: bool
     allocation_tolerance: float
     enable_health_checks: bool
 
@@ -105,8 +102,8 @@ class SafetyConfig:
 @dataclass
 class PortfolioConfig:
     """Portfolio configuration."""
-    allocation: dict[str, float]
-    total_investment: float
+    allocation: dict[str, Decimal]
+    total_investment: Decimal
 
 
 @dataclass
@@ -118,15 +115,15 @@ class APIConfig:
 
 @dataclass
 class TradeResult:
-    """Result of a single trade execution."""
+    """Result of a single product's buy."""
     product_id: str
     success: bool
-    quote_amount: float
-    filled_size: Optional[Decimal]
-    filled_value: Optional[Decimal]  # USD value of filled amount
+    quote_amount: Decimal
+    filled_size: Decimal
+    filled_value: Decimal
     execution_time: float
     attempts: int
-    completion_percentage: float = 0.0  # Percentage of target filled
+    completion_percentage: Decimal = Decimal('0')
     error_message: Optional[str] = None
 
 
@@ -137,4 +134,4 @@ class TradingSummary:
     successful_trades: int
     failed_trades: int
     total_execution_time: float
-    results: list[TradeResult]
+    results: list[TradeResult] = field(default_factory=list)
