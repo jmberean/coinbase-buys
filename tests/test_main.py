@@ -1,0 +1,84 @@
+"""End-to-end run of main() against the fake exchange (no network, no WebSocket)."""
+
+import json
+import threading
+import unittest
+from decimal import Decimal as D
+from unittest import mock
+
+import main
+from core.market_data import MarketDataProvider
+from models.types import (
+    APIConfig, CircuitBreakerConfig, LoggingConfig, PortfolioConfig,
+    SafetyConfig, TradingConfig, WebSocketConfig,
+)
+from tests.fakes import FakeRestClient
+
+PRODUCTS = {'ETH-USD': D('0.5'), 'SOL-USD': D('0.5')}
+
+
+def make_config(dry_run=False, health=True, total='20'):
+    return {
+        'api': APIConfig('organizations/x/apiKeys/y', 'secret-value-123456'),
+        'portfolio': PortfolioConfig(dict(PRODUCTS), D(total)),
+        'env_warnings': [],
+        'trading': TradingConfig(max_chase_time=5, max_reprices=5, min_api_interval=0, loop_interval=0.01,
+                                 min_reprice_interval=0.05, order_poll_interval=0.05,
+                                 completion_threshold_percentage=D('99'), max_concurrent_products=10),
+        'circuit_breaker': CircuitBreakerConfig(5, 3),
+        'websocket': WebSocketConfig(1, 60, 15),
+        'logging': LoggingConfig('WARNING', 'logs', False, 0),
+        'safety': SafetyConfig(dry_run=dry_run, allocation_tolerance=0.01, enable_health_checks=health),
+    }
+
+
+def fake_start(self):
+    """Replace the WebSocket connection with an injected book snapshot."""
+    for pid in self.products:
+        self._on_message(json.dumps({"channel": "l2_data", "events": [{
+            "type": "snapshot", "product_id": pid, "updates": [
+                {"side": "bid", "price_level": "100.00", "new_quantity": "1"},
+                {"side": "offer", "price_level": "100.10", "new_quantity": "1"}]}]}))
+
+
+class MainEndToEndTests(unittest.TestCase):
+
+    def run_main(self, config, rest):
+        main.stop_event.clear()
+        with mock.patch.object(main, 'load_all_config', return_value=config), \
+             mock.patch.object(main, 'RESTClient', return_value=rest), \
+             mock.patch.object(main, 'setup_logger'), \
+             mock.patch.object(MarketDataProvider, 'start', fake_start), \
+             mock.patch.object(MarketDataProvider, 'stop', lambda self: None):
+            return main.main()
+
+    def test_buys_all_products_post_only(self):
+        rest = FakeRestClient(auto_fill=True)
+        self.assertEqual(self.run_main(make_config(), rest), 0)
+        bought = {o['product_id']: o['filled_value'] for o in rest.orders.values()}
+        self.assertEqual(set(bought), set(PRODUCTS))
+        for value in bought.values():
+            self.assertLessEqual(value, D('10'))
+            self.assertGreaterEqual(value, D('9.90'))
+
+    def test_insufficient_balance_aborts_before_trading(self):
+        rest = FakeRestClient(auto_fill=True, usd='5')
+        self.assertEqual(self.run_main(make_config(), rest), 1)
+        self.assertEqual(rest.placed, [])
+
+    def test_unfilled_orders_are_cancelled_and_exit_code_signals_failure(self):
+        rest = FakeRestClient(auto_fill=False)
+        cfg = make_config()
+        cfg['trading'].max_chase_time = 0.3
+        self.assertEqual(self.run_main(cfg, rest), 2)
+        self.assertTrue(rest.placed)
+        self.assertTrue(all(o['status'] == 'CANCELLED' for o in rest.orders.values()))
+
+    def test_dry_run_places_no_real_orders(self):
+        rest = FakeRestClient(auto_fill=True)
+        self.assertEqual(self.run_main(make_config(dry_run=True), rest), 0)
+        self.assertEqual(rest.placed, [])
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -7,7 +7,6 @@ Run: .venv/bin/python -m unittest discover -s tests -v
 import threading
 import unittest
 from decimal import Decimal
-from types import SimpleNamespace
 
 from core.market_data import MarketDataProvider
 from core.order_manager import TradingEngine, size_for_quote
@@ -15,6 +14,8 @@ from core.precision import ProductCatalog
 from models.types import CircuitBreakerConfig, TradingConfig, WebSocketConfig
 from strategies.limit_price import TopOfBookStrategy
 from utils.validators import redact, register_secret
+
+from tests.fakes import FakeRestClient as FakeExchange
 
 D = Decimal
 PID = 'ETH-USD'
@@ -24,57 +25,6 @@ SPEC = {
     'quote_min_size': '1', 'quote_max_size': '1000000',
     'base_increment': '0.00000001', 'quote_increment': '0.01', 'price_increment': '0.01',
 }
-
-
-class FakeExchange:
-    """Minimal stand-in for coinbase RESTClient."""
-
-    def __init__(self):
-        self.orders = {}          # order_id -> dict
-        self.placed = []
-        self.cancelled = []
-        self.fail_next_place_after_landing = False
-        self.lock = threading.Lock()
-        self.n = 0
-
-    def limit_order_gtc_buy(self, client_order_id, product_id, base_size, limit_price, post_only):
-        assert post_only is True
-        with self.lock:
-            self.n += 1
-            oid = f"o{self.n}"
-            self.orders[oid] = dict(order_id=oid, client_order_id=client_order_id, product_id=product_id,
-                                    size=D(base_size), price=D(limit_price), status='OPEN',
-                                    filled_size=D(0), filled_value=D(0))
-            self.placed.append(oid)
-            if self.fail_next_place_after_landing:
-                self.fail_next_place_after_landing = False
-                raise TimeoutError("read timed out")
-        return SimpleNamespace(success=True, success_response={'order_id': oid})
-
-    def fill(self, oid, fraction):
-        o = self.orders[oid]
-        o['filled_size'] = (o['size'] * D(str(fraction))).quantize(D('0.00000001'))
-        o['filled_value'] = o['filled_size'] * o['price']
-        if o['filled_size'] >= o['size']:
-            o['status'] = 'FILLED'
-
-    def get_order(self, order_id):
-        o = self.orders[order_id]
-        return SimpleNamespace(order=SimpleNamespace(
-            status=o['status'], filled_size=str(o['filled_size']), filled_value=str(o['filled_value'])))
-
-    def cancel_orders(self, order_ids):
-        for oid in order_ids:
-            self.cancelled.append(oid)
-            if self.orders[oid]['status'] == 'OPEN':
-                self.orders[oid]['status'] = 'CANCELLED'
-        return SimpleNamespace(results=[])
-
-    def list_orders(self, product_ids, order_status, limit, cursor):
-        orders = [SimpleNamespace(order_id=o['order_id'], client_order_id=o['client_order_id'])
-                  for o in self.orders.values()
-                  if o['status'] == 'OPEN' and o['product_id'] in product_ids]
-        return SimpleNamespace(orders=orders, has_next=False, cursor=None)
 
 
 def make(exchange, max_time=3.0, threshold='99'):
