@@ -127,7 +127,11 @@ app/build_mac_app.sh          # installs ~/Applications/Crypto Buys.app
 
 Open **Crypto Buys** from Finder or Spotlight, then drag it to the Dock to keep it there.
 
-- One row per coin (`BTC`, `ETH`, … - `-USD` is added for you) with a dollar amount (min $1)
+- One row per coin (`BTC`, `ETH`, … - `-USD` is added for you)
+- **Dollar amounts** mode: type a dollar amount per coin (min $1 each)
+- **Percentages** mode: type one *Total to spend* and a % per coin; each row shows its dollar
+  value, **Split evenly** fills equal shares, and percentages must total 100% (33.33 × 3 is fine).
+  Switching modes converts what you typed
 - **Test run** checkbox simulates everything with live prices but places no orders
 - **Buy** asks for confirmation before spending real money, then shows a live log
 - **Stop** cancels any open orders and exits cleanly
