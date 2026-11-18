@@ -67,6 +67,27 @@ class MainEndToEndTests(unittest.TestCase):
         self.assertEqual(self.run_main(make_config(), rest), 1)
         self.assertEqual(rest.placed, [])
 
+    def test_balance_check_includes_maker_fee(self):
+        # $20 order + 0.4% fee = $20.08 > $20.05 available
+        rest = FakeRestClient(auto_fill=True, usd='20.05')
+        self.assertEqual(self.run_main(make_config(), rest), 1)
+        self.assertEqual(rest.placed, [])
+        rest = FakeRestClient(auto_fill=True, usd='20.08')
+        self.assertEqual(self.run_main(make_config(), rest), 0)
+
+    def test_balance_flag_prints_json(self):
+        import io, contextlib
+        rest = FakeRestClient(usd='123.45', maker_fee='0.0025')
+        out = io.StringIO()
+        main.stop_event.clear()
+        with mock.patch.object(main, 'load_all_config', return_value=make_config()), \
+             mock.patch.object(main, 'RESTClient', return_value=rest), \
+             contextlib.redirect_stdout(out):
+            self.assertEqual(main.main(['--balance']), 0)
+        self.assertEqual(json.loads(out.getvalue().strip().splitlines()[-1]),
+                         {"usd_available": "123.45", "maker_fee_rate": "0.0025"})
+        self.assertEqual(rest.placed, [])
+
     def test_unfilled_orders_are_cancelled_and_exit_code_signals_failure(self):
         rest = FakeRestClient(auto_fill=False)
         cfg = make_config()

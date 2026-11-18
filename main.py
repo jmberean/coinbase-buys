@@ -9,6 +9,7 @@ Coinbase Advanced post-only portfolio buyer.
 """
 
 import argparse
+import json
 import logging
 import signal
 import sys
@@ -26,7 +27,7 @@ from core.market_data import MarketDataProvider
 from core.order_manager import TradingEngine
 from core.products import ProductCatalog
 from models.types import PortfolioConfig, TradeResult, TradingSummary
-from utils.logging import setup_logger
+from utils.logging import setup_logger, setup_stderr_logging
 from utils.network import force_ipv4
 from utils.validators import register_secret, sanitize_error_message
 
@@ -52,10 +53,18 @@ def perform_health_checks(exchange: Exchange, portfolio: PortfolioConfig, catalo
     except Exception as e:
         logger.error(f"❌ Could not verify USD balance: {sanitize_error_message(e)}")
         return False
-    if usd < portfolio.total_investment:
-        logger.error(f"❌ Insufficient USD: ${usd:.2f} available, ${portfolio.total_investment:.2f} needed")
+    try:
+        fee_rate = exchange.maker_fee_rate()
+    except Exception as e:
+        fee_rate = Decimal('0')
+        logger.warning(f"⚠️ Could not read fee tier ({sanitize_error_message(e)}); checking balance without fees")
+    # Coinbase charges the fee on top of the order value for buys
+    needed = portfolio.total_investment * (1 + fee_rate)
+    if usd < needed:
+        fee_note = f" incl. {fee_rate * 100:.2f}% maker fee" if fee_rate else ""
+        logger.error(f"❌ Insufficient USD: ${usd:.2f} available, ${needed:.2f} needed{fee_note}")
         return False
-    logger.info(f"✅ USD balance ${usd:.2f} available")
+    logger.info(f"✅ USD balance ${usd:.2f} available (maker fee {fee_rate * 100:.2f}%)")
 
     for product_id in portfolio.allocation:
         spec = catalog.get_product_spec(product_id)
@@ -101,12 +110,34 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Post-only Coinbase portfolio buyer")
     parser.add_argument("--portfolio", type=Path, default=Path("config/portfolio.yaml"),
                         help="portfolio YAML (fractions or exact 'amounts')")
+    parser.add_argument("--balance", action="store_true",
+                        help="print available USD and maker fee rate as JSON, then exit")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", dest="dry_run", action="store_true", default=None,
                       help="simulate orders (overrides config.yaml)")
     mode.add_argument("--live", dest="dry_run", action="store_false",
                       help="place real orders (overrides config.yaml)")
     return parser.parse_args(argv)
+
+
+def print_balance(config: dict) -> int:
+    """`--balance`: one JSON line on stdout for the Mac app. No log file is written."""
+    setup_stderr_logging()
+    if config['network'].force_ipv4:
+        force_ipv4()
+    rest_client = RESTClient(api_key=config['api'].api_key, api_secret=config['api'].api_secret, timeout=10)
+    exchange = CoinbaseExchange(rest_client, config['trading'].min_api_interval)
+    try:
+        result = {"usd_available": str(exchange.usd_available())}
+    except Exception as e:
+        print(json.dumps({"error": sanitize_error_message(e, 200)}))
+        return 1
+    try:
+        result["maker_fee_rate"] = str(exchange.maker_fee_rate())
+    except Exception:
+        result["maker_fee_rate"] = None
+    print(json.dumps(result))
+    return 0
 
 
 def main(argv=None) -> int:
@@ -123,6 +154,8 @@ def main(argv=None) -> int:
 
     register_secret(config['api'].api_key)
     register_secret(config['api'].api_secret)
+    if args.balance:
+        return print_balance(config)
 
     lc = config['logging']
     setup_logger(Path(lc.log_directory), lc.level, lc.console_output, lc.max_log_files)

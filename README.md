@@ -132,6 +132,9 @@ Open **Crypto Buys** from Finder or Spotlight, then drag it to the Dock to keep 
 - **Percentages** mode: type one *Total to spend* and a % per coin; each row shows its dollar
   value, **Split evenly** fills equal shares, and percentages must total 100% (33.33 × 3 is fine).
   Switching modes converts what you typed
+- **Available to buy** at the top shows the USD in the API key's portfolio (read live from
+  Coinbase, minus room for your maker fee). **Use all** fills that in as the total; in percentage
+  mode the total starts at it automatically. Orders larger than it are blocked
 - **Test run** checkbox simulates everything with live prices but places no orders
 - **Buy** asks for confirmation before spending real money, then shows a live log
 - **Stop** cancels any open orders and exits cleanly
@@ -152,6 +155,7 @@ amounts:
 
 ```bash
 .venv/bin/python main.py --portfolio my-order.yaml --dry-run   # or --live
+.venv/bin/python main.py --balance                              # available USD + maker fee as JSON
 ```
 
 ---

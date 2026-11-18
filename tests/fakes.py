@@ -15,13 +15,14 @@ SPEC_FIELDS = {
 class FakeRestClient:
     """Minimal stand-in for coinbase.rest.RESTClient, shaped like its responses."""
 
-    def __init__(self, auto_fill=False, usd='1000', books=None):
+    def __init__(self, auto_fill=False, usd='1000', books=None, maker_fee='0.004'):
         self.orders = {}
         self.placed = []
         self.cancelled = []
         self.fail_next_place_after_landing = False
         self.auto_fill = auto_fill
         self.usd = usd
+        self.maker_fee = maker_fee
         self.books = books or {}
         self.lock = threading.Lock()
         self.n = 0
@@ -77,6 +78,9 @@ class FakeRestClient:
             accounts=[SimpleNamespace(currency='BTC', available_balance={'value': '1'}),
                       SimpleNamespace(currency='USD', available_balance={'value': self.usd})],
             has_next=False, cursor=None)
+
+    def get_transaction_summary(self):
+        return SimpleNamespace(fee_tier={'maker_fee_rate': self.maker_fee, 'taker_fee_rate': '0.006'})
 
     def get_product(self, product_id):
         return SimpleNamespace(product_id=product_id, trading_disabled=False, is_disabled=False,

@@ -49,6 +49,7 @@ class PlaceResult:
 class Exchange(Protocol):
     def get_product_spec(self, product_id: str) -> ProductSpec: ...
     def usd_available(self) -> Decimal: ...
+    def maker_fee_rate(self) -> Decimal: ...
     def best_bid_ask(self, product_id: str) -> Optional[tuple[Decimal, Decimal]]: ...
     def place_post_only_buy(self, client_order_id: str, product_id: str,
                             base_size: Decimal, limit_price: Decimal) -> PlaceResult: ...
@@ -126,6 +127,14 @@ class CoinbaseExchange:
             raise ExchangeError("No USD account found")
         return total
 
+    def maker_fee_rate(self) -> Decimal:
+        """Account's current maker fee as a fraction (e.g. 0.004 = 0.40%)."""
+        resp = self._call(self.rest.get_transaction_summary)
+        rate = _field(_field(resp, 'fee_tier') or {}, 'maker_fee_rate')
+        if rate in (None, ''):
+            raise ExchangeError("Fee tier not available")
+        return Decimal(str(rate))
+
     def best_bid_ask(self, product_id: str) -> Optional[tuple[Decimal, Decimal]]:
         resp = self._call(self.rest.get_best_bid_ask, product_ids=[product_id])
         for pb in _field(resp, 'pricebooks') or []:
@@ -192,6 +201,9 @@ class SimulatedExchange:
 
     def usd_available(self) -> Decimal:
         return self.real.usd_available()
+
+    def maker_fee_rate(self) -> Decimal:
+        return self.real.maker_fee_rate()
 
     def best_bid_ask(self, product_id: str) -> Optional[tuple[Decimal, Decimal]]:
         return self.real.best_bid_ask(product_id)

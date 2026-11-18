@@ -175,6 +175,10 @@ class BuyApp:
         self.tmpdir = None
         self.rows: list[OrderRow] = []
         self.first_error = None
+        self.available = None      # Coinbase USD balance in the key's portfolio
+        self.spendable = None      # what can be spent after the maker fee
+        self.fee_rate = Decimal("0")
+        self.balance_loaded_once = False
         state = load_initial_state()
 
         root.title("Crypto Buys")
@@ -199,6 +203,20 @@ class BuyApp:
                  font=("Helvetica", 22, "bold")).pack(anchor="w")
         tk.Label(outer, text="Post-only (maker) orders · Enter dollar amounts or percentages",
                  bg=COLORS["bg"], fg=COLORS["muted"], font=("Helvetica", 12)).pack(anchor="w", pady=(0, 12))
+
+        balance_bar = tk.Frame(outer, bg=COLORS["bg"])
+        balance_bar.pack(fill="x", pady=(0, 8))
+        self.balance_label = tk.Label(balance_bar, text="Available to buy: checking…", bg=COLORS["bg"],
+                                      fg=COLORS["text"], font=("Helvetica", 15, "bold"))
+        self.balance_label.pack(side="left")
+        self.balance_note = tk.Label(balance_bar, text="", bg=COLORS["bg"], fg=COLORS["muted"],
+                                     font=("Helvetica", 12))
+        self.balance_note.pack(side="left", padx=(8, 0))
+        for text, cmd in (("↻ Refresh", self.fetch_balance), ("Use all", self.use_all)):
+            lbl = tk.Label(balance_bar, text=text, bg=COLORS["bg"], fg=COLORS["test"],
+                           font=("Helvetica", 13, "bold"), cursor="pointinghand")
+            lbl.bind("<Button-1>", lambda e, c=cmd: self.proc is None and c())
+            lbl.pack(side="right", padx=(12, 0))
 
         card = tk.Frame(outer, bg=COLORS["card"], padx=16, pady=12,
                         highlightbackground="#e5e7eb", highlightthickness=1)
@@ -272,6 +290,60 @@ class BuyApp:
         root.bind("<Command-Return>", lambda e: self.on_buy())
         self.refresh()
         self.root.after(100, self.drain_output)
+        self.fetch_balance()
+
+    # ------------------------------------------------------------ balance
+
+    def fetch_balance(self):
+        """Ask the bot (main.py --balance) for the USD available to this API key."""
+        self.balance_label.config(text="Available to buy: checking…", fg=COLORS["text"])
+
+        def worker():
+            try:
+                out = subprocess.run([sys.executable, "-u", "main.py", "--balance"], cwd=ROOT,
+                                     capture_output=True, text=True, timeout=30)
+                lines = [l for l in out.stdout.splitlines() if l.startswith("{")]
+                data = json.loads(lines[-1]) if lines else {"error": "no answer from Coinbase"}
+            except Exception as e:  # timeout, bad JSON, missing venv...
+                data = {"error": type(e).__name__}
+            self.lines.put(("__balance__", data))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_balance(self, data: dict):
+        if "error" in data:
+            self.available = self.spendable = None
+            self.balance_label.config(text="Available to buy: unknown", fg=COLORS["warn"])
+            self.balance_note.config(text=f"({data['error'][:60]})")
+            self.refresh()
+            return
+        self.available = Decimal(data["usd_available"])
+        self.fee_rate = Decimal(data["maker_fee_rate"]) if data.get("maker_fee_rate") else Decimal("0")
+        # Coinbase adds the maker fee on top of each buy, so leave room for it
+        self.spendable = (self.available / (1 + self.fee_rate)).quantize(CENT, rounding="ROUND_DOWN")
+        self.balance_label.config(text=f"Available to buy: ${self.spendable:,.2f}",
+                                  fg=COLORS["text"] if self.spendable >= MIN_ORDER else COLORS["warn"])
+        note = f"USD balance ${self.available:,.2f}"
+        if self.fee_rate:
+            note += f" · {self.fee_rate * 100:.2f}% maker fee reserved"
+        self.balance_note.config(text=note)
+        if not self.balance_loaded_once and self.mode.get() == PCT and self.spendable >= MIN_ORDER:
+            self._set_total(self.spendable)  # percentage mode starts from the real balance
+        self.balance_loaded_once = True
+        self.refresh()
+
+    def use_all(self):
+        if self.spendable is None or self.spendable < MIN_ORDER:
+            return
+        if self.mode.get() != PCT:
+            self.mode.set(PCT)
+            self.on_mode_change()
+        self._set_total(self.spendable)
+        self.refresh()
+
+    def _set_total(self, value: Decimal):
+        self.total_entry.delete(0, "end")
+        self.total_entry.insert(0, f"{value:.2f}")
 
     # ------------------------------------------------------------ rows & modes
 
@@ -367,6 +439,14 @@ class BuyApp:
 
     def parse_order(self):
         """Return ({'BTC-USD': Decimal amount}, [errors])."""
+        amounts, errors = self._parse_entries()
+        total = sum(amounts.values(), Decimal("0"))
+        if not errors and self.spendable is not None and total > self.spendable:
+            errors.append(f"${total:,.2f} is more than the ${self.spendable:,.2f} available to buy "
+                          "— add USD to the portfolio or lower the amounts")
+        return amounts, errors
+
+    def _parse_entries(self):
         pct_mode = self.mode.get() == PCT
         entries, errors, seen = [], [], set()
         for row in self.rows:
@@ -517,7 +597,9 @@ class BuyApp:
         try:
             while True:
                 item = self.lines.get_nowait()
-                if isinstance(item, tuple):
+                if isinstance(item, tuple) and item[0] == "__balance__":
+                    self.on_balance(item[1])
+                elif isinstance(item, tuple):
                     self.finish(item[1])
                 else:
                     self.append_log(item)
@@ -542,6 +624,7 @@ class BuyApp:
             reason = self.first_error or "see log"
             msg, color = f"❌ {prefix}Failed — {reason}", COLORS["stop"]
         self.status.config(text=msg, fg=color)
+        self.fetch_balance()
 
     # ------------------------------------------------------------ log
 

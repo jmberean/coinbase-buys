@@ -67,7 +67,8 @@ class AppModeTests(unittest.TestCase):
         state = {"rows": [["BTC", "6.00"], ["ETH", "4.00"]], "test_mode": True, "mode": "usd", "total": ""}
         for w in self.root.winfo_children():
             w.destroy()
-        with mock.patch.object(buy_app, "load_initial_state", return_value=state):
+        with mock.patch.object(buy_app, "load_initial_state", return_value=state), \
+             mock.patch.object(buy_app.BuyApp, "fetch_balance"):
             self.app = buy_app.BuyApp(self.root)
 
     def set_values(self, *values):
@@ -134,6 +135,42 @@ class AppModeTests(unittest.TestCase):
         self.set_values("95", "5")
         amounts, errors = self.app.parse_order()
         self.assertIn("ETH: 5% of $10.00 is $0.50", errors[0])
+
+    def test_balance_is_shown_minus_fee(self):
+        self.app.on_balance({"usd_available": "100.00", "maker_fee_rate": "0.004"})
+        self.assertEqual(self.app.spendable, D('99.60'))
+        self.assertEqual(self.app.balance_label['text'], "Available to buy: $99.60")
+        self.assertIn("USD balance $100.00", self.app.balance_note['text'])
+
+    def test_order_above_available_is_blocked(self):
+        self.app.on_balance({"usd_available": "8.00", "maker_fee_rate": "0"})
+        amounts, errors = self.app.parse_order()   # $6 + $4 = $10 > $8
+        self.assertIn("more than the $8.00 available", errors[0])
+        self.assertFalse(self.app.buy_btn.enabled)
+
+    def test_use_all_switches_to_percent_and_fills_total(self):
+        self.app.on_balance({"usd_available": "50.20", "maker_fee_rate": "0.004"})
+        self.app.use_all()
+        self.assertEqual(self.app.mode.get(), "pct")
+        self.assertEqual(self.app.total_entry.get(), "50.00")
+        amounts, errors = self.app.parse_order()
+        self.assertEqual(errors, [])
+        self.assertEqual(amounts, {'BTC-USD': D('30.00'), 'ETH-USD': D('20.00')})
+
+    def test_percent_mode_starts_from_real_balance(self):
+        self.switch("pct")
+        self.app.on_balance({"usd_available": "30.00", "maker_fee_rate": None})
+        self.assertEqual(self.app.total_entry.get(), "30.00")
+        # later refreshes don't overwrite what the user typed
+        self.app._set_total(D('12'))
+        self.app.on_balance({"usd_available": "30.00", "maker_fee_rate": None})
+        self.assertEqual(self.app.total_entry.get(), "12.00")
+
+    def test_balance_error_does_not_block(self):
+        self.app.on_balance({"error": "401 Client Error"})
+        self.assertIsNone(self.app.spendable)
+        self.assertEqual(self.app.parse_order()[1], [])
+        self.assertIn("unknown", self.app.balance_label['text'])
 
     def test_order_file_contains_exact_amounts(self):
         self.switch("pct")

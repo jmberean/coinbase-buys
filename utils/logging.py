@@ -69,16 +69,7 @@ def setup_logger(
         console_handler.setFormatter(formatter)
         root.addHandler(console_handler)
 
-    # The Coinbase SDK attaches its own unsanitized console handler to its
-    # loggers at import time. Remove those so SDK output only goes through the
-    # redacting handlers above, and keep third-party libraries quiet.
-    quiet_level = max(numeric_level, logging.WARNING)
-    for name in list(logging.root.manager.loggerDict):
-        if name.split('.')[0] in ('coinbase', 'websockets', 'urllib3'):
-            lib_logger = logging.getLogger(name)
-            lib_logger.handlers.clear()
-            lib_logger.propagate = True
-            lib_logger.setLevel(quiet_level)
+    quiet_third_party(numeric_level)
 
     logger = logging.getLogger('bot')
     logger.info("=" * 60)
@@ -86,6 +77,31 @@ def setup_logger(
     logger.info(f"Log file: {log_filename}")
     logger.info("=" * 60)
     return logger
+
+
+def quiet_third_party(level: int = logging.INFO) -> None:
+    """
+    The Coinbase SDK attaches its own unsanitized console handler to its
+    loggers at import time. Remove those so SDK output only goes through the
+    root logger's redacting handlers, and keep third-party libraries quiet.
+    """
+    quiet_level = max(level, logging.WARNING)
+    for name in list(logging.root.manager.loggerDict):
+        if name.split('.')[0] in ('coinbase', 'websockets', 'urllib3'):
+            lib_logger = logging.getLogger(name)
+            lib_logger.handlers.clear()
+            lib_logger.propagate = True
+            lib_logger.setLevel(quiet_level)
+
+
+def setup_stderr_logging(level: int = logging.WARNING) -> None:
+    """Redacting stderr-only logging (no log file), for quick one-off commands."""
+    handler = logging.StreamHandler()
+    handler.setFormatter(SanitizingFormatter('%(levelname)s | %(message)s'))
+    root = logging.getLogger()
+    root.handlers[:] = [handler]
+    root.setLevel(level)
+    quiet_third_party(level)
 
 
 def _cleanup_old_logs(log_dir: Path, max_files: int) -> None:
