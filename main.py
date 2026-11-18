@@ -26,6 +26,7 @@ from core.order_manager import TradingEngine
 from core.products import ProductCatalog
 from models.types import PortfolioConfig, TradeResult, TradingSummary
 from utils.logging import setup_logger
+from utils.network import force_ipv4
 from utils.validators import register_secret, sanitize_error_message
 
 PRODUCT_SPECS_FALLBACK = Path("data/coinbase_product_specs.json")
@@ -112,6 +113,10 @@ def main() -> int:
     setup_logger(Path(lc.log_directory), lc.level, lc.console_output, lc.max_log_files)
     for warning in config['env_warnings']:
         logger.warning(f"🔐 {warning}")
+
+    if config['network'].force_ipv4:
+        force_ipv4()
+        logger.info("🌐 IPv4-only networking enabled (matches an IPv4 API key whitelist)")
 
     safety = config['safety']
     portfolio: PortfolioConfig = config['portfolio']

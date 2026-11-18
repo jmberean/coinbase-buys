@@ -69,9 +69,16 @@ def setup_logger(
         console_handler.setFormatter(formatter)
         root.addHandler(console_handler)
 
-    # Keep third-party libraries quiet unless debugging
-    for noisy in ('websockets', 'urllib3', 'coinbase'):
-        logging.getLogger(noisy).setLevel(max(numeric_level, logging.WARNING))
+    # The Coinbase SDK attaches its own unsanitized console handler to its
+    # loggers at import time. Remove those so SDK output only goes through the
+    # redacting handlers above, and keep third-party libraries quiet.
+    quiet_level = max(numeric_level, logging.WARNING)
+    for name in list(logging.root.manager.loggerDict):
+        if name.split('.')[0] in ('coinbase', 'websockets', 'urllib3'):
+            lib_logger = logging.getLogger(name)
+            lib_logger.handlers.clear()
+            lib_logger.propagate = True
+            lib_logger.setLevel(quiet_level)
 
     logger = logging.getLogger('bot')
     logger.info("=" * 60)

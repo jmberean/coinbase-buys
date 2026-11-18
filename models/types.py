@@ -102,6 +102,12 @@ class WebSocketConfig:
 
 
 @dataclass
+class NetworkConfig:
+    """Network configuration."""
+    force_ipv4: bool
+
+
+@dataclass
 class LoggingConfig:
     """Logging configuration."""
     level: str

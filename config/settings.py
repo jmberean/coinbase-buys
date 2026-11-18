@@ -17,6 +17,7 @@ from models.types import (
     APIConfig,
     CircuitBreakerConfig,
     LoggingConfig,
+    NetworkConfig,
     PortfolioConfig,
     SafetyConfig,
     TradingConfig,
@@ -114,6 +115,9 @@ def load_trading_config(config_path: Path = Path("config/config.yaml")) -> dict:
         stale_reconnect_timeout=float(w.get('stale_reconnect_timeout', 15)),
     )
 
+    n = data.get('network', {}) or {}
+    network_config = NetworkConfig(force_ipv4=bool(n.get('force_ipv4', True)))
+
     lg = data.get('logging', {}) or {}
     logging_config = LoggingConfig(
         level=str(lg.get('level', 'INFO')),
@@ -133,6 +137,7 @@ def load_trading_config(config_path: Path = Path("config/config.yaml")) -> dict:
         'trading': trading_config,
         'circuit_breaker': circuit_breaker_config,
         'websocket': websocket_config,
+        'network': network_config,
         'logging': logging_config,
         'safety': safety_config,
     }

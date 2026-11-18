@@ -51,6 +51,12 @@ websocket:
   # force a reconnect
   stale_reconnect_timeout: 15
 
+network:
+  # Connect to Coinbase over IPv4 only. Keep this on if your API key's IP
+  # whitelist contains your IPv4 address: on dual-stack networks Python would
+  # otherwise use IPv6 and every request fails with 401 Unauthorized.
+  force_ipv4: true
+
 logging:
   # Log level: DEBUG, INFO, WARNING, ERROR, CRITICAL
   level: INFO
@@ -66,7 +72,7 @@ logging:
 
 safety:
   # Enable dry-run mode (simulates trades without placing real orders)
-  dry_run: false
+  dry_run: true
 
   # Portfolio allocation must sum to 1.0 within this tolerance
   allocation_tolerance: 0.01

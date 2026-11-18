@@ -9,7 +9,7 @@ from unittest import mock
 import main
 from core.market_data import MarketDataProvider
 from models.types import (
-    APIConfig, CircuitBreakerConfig, LoggingConfig, PortfolioConfig,
+    APIConfig, CircuitBreakerConfig, LoggingConfig, NetworkConfig, PortfolioConfig,
     SafetyConfig, TradingConfig, WebSocketConfig,
 )
 from tests.fakes import FakeRestClient
@@ -27,6 +27,7 @@ def make_config(dry_run=False, health=True, total='20'):
                                  completion_threshold_percentage=D('99'), max_concurrent_products=10),
         'circuit_breaker': CircuitBreakerConfig(5, 3),
         'websocket': WebSocketConfig(1, 60, 15),
+        'network': NetworkConfig(force_ipv4=False),
         'logging': LoggingConfig('WARNING', 'logs', False, 0),
         'safety': SafetyConfig(dry_run=dry_run, allocation_tolerance=0.01, enable_health_checks=health),
     }

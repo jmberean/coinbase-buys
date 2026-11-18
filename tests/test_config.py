@@ -55,6 +55,37 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg['trading'].completion_threshold_percentage, D('99.0'))
         self.assertEqual(cfg['trading'].max_concurrent_products, 10)
 
+    def test_force_ipv4_defaults_on(self):
+        p = self.write('c.yaml', "trading: {}\n")
+        self.assertTrue(load_trading_config(p)['network'].force_ipv4)
+
+    def test_force_ipv4_resolves_only_ipv4(self):
+        import socket
+        from utils.network import force_ipv4, restore_default_resolution
+        force_ipv4()
+        try:
+            families = {r[0] for r in socket.getaddrinfo('localhost', 443)}
+            self.assertEqual(families, {socket.AF_INET})
+        finally:
+            restore_default_resolution()
+
+    def test_sdk_logger_handlers_are_replaced(self):
+        import logging
+        from coinbase.rest import RESTClient  # noqa: F401  (creates SDK loggers)
+        from utils.logging import setup_logger
+        root_handlers = logging.getLogger().handlers[:]
+        try:
+            setup_logger(self.path / 'logs', 'INFO', False, 0)
+            sdk = [n for n in logging.root.manager.loggerDict if n.startswith('coinbase')]
+            self.assertTrue(sdk)
+            for name in sdk:
+                self.assertEqual(logging.getLogger(name).handlers, [], name)
+            self.assertEqual(oct((self.path / 'logs').stat().st_mode & 0o777), '0o700')
+        finally:
+            for h in logging.getLogger().handlers:
+                h.close()
+            logging.getLogger().handlers[:] = root_handlers
+
     def test_api_secret_escaped_newlines_are_expanded(self):
         p = self.write('.env', 'COINBASE_API_KEY=organizations/x/apiKeys/y\n'
                                'COINBASE_API_SECRET="-----BEGIN EC PRIVATE KEY-----\\nABC\\n-----END EC PRIVATE KEY-----"\n')
