@@ -1,0 +1,72 @@
+"""CoinbaseExchange adapter: SDK response parsing and error handling."""
+
+import unittest
+from decimal import Decimal as D
+from types import SimpleNamespace
+
+from core.exchange import CoinbaseExchange, ExchangeError
+from tests.fakes import FakeRestClient
+from utils.validators import register_secret
+
+
+class ExchangeAdapterTests(unittest.TestCase):
+
+    def test_successful_placement_returns_order_id(self):
+        ex = CoinbaseExchange(FakeRestClient(), 0)
+        r = ex.place_post_only_buy('cid', 'ETH-USD', D('0.1'), D('100'))
+        self.assertTrue(r.success)
+        self.assertEqual(r.order_id, 'o1')
+
+    def test_rejection_is_a_result_not_an_exception(self):
+        rest = FakeRestClient()
+        rest.limit_order_gtc_buy = lambda **kw: SimpleNamespace(
+            success=False, error_response={'error': 'INVALID_LIMIT_PRICE_POST_ONLY'})
+        r = CoinbaseExchange(rest, 0).place_post_only_buy('cid', 'ETH-USD', D('0.1'), D('100'))
+        self.assertFalse(r.success)
+        self.assertIn('POST_ONLY', r.error)
+
+    def test_transport_error_raises_sanitized_exchange_error(self):
+        register_secret('super-secret-value-xyz')
+        rest = FakeRestClient()
+
+        def boom(**kw):
+            raise ConnectionError("failed with super-secret-value-xyz")
+        rest.limit_order_gtc_buy = boom
+        with self.assertRaises(ExchangeError) as cm:
+            CoinbaseExchange(rest, 0).place_post_only_buy('cid', 'ETH-USD', D('0.1'), D('100'))
+        self.assertNotIn('super-secret-value-xyz', str(cm.exception))
+
+    def test_usd_balance_is_summed_across_pages(self):
+        rest = FakeRestClient()
+        pages = [
+            SimpleNamespace(accounts=[SimpleNamespace(currency='BTC', available_balance={'value': '1'})],
+                            has_next=True, cursor='p2'),
+            SimpleNamespace(accounts=[SimpleNamespace(currency='USD', available_balance={'value': '12.34'})],
+                            has_next=False, cursor=None),
+        ]
+        rest.get_accounts = lambda limit, cursor: pages[0 if cursor is None else 1]
+        self.assertEqual(CoinbaseExchange(rest, 0).usd_available(), D('12.34'))
+
+    def test_missing_usd_account_raises(self):
+        rest = FakeRestClient()
+        rest.get_accounts = lambda limit, cursor: SimpleNamespace(accounts=[], has_next=False, cursor=None)
+        with self.assertRaises(ExchangeError):
+            CoinbaseExchange(rest, 0).usd_available()
+
+    def test_order_snapshot_and_open_orders(self):
+        rest = FakeRestClient()
+        ex = CoinbaseExchange(rest, 0)
+        ex.place_post_only_buy('cid-1', 'ETH-USD', D('1'), D('100'))
+        rest.fill('o1', 0.25)
+        snap = ex.get_order('o1')
+        self.assertEqual((snap.status, snap.filled_size, snap.filled_value), ('OPEN', D('0.25'), D('25.00')))
+        self.assertEqual([o.client_order_id for o in ex.list_open_orders(['ETH-USD'])], ['cid-1'])
+
+    def test_product_spec_parsed_to_decimals(self):
+        spec = CoinbaseExchange(FakeRestClient(), 0).get_product_spec('ETH-USD')
+        self.assertEqual(spec.price_increment, D('0.01'))
+        self.assertTrue(spec.accepts_new_orders)
+
+
+if __name__ == '__main__':
+    unittest.main()

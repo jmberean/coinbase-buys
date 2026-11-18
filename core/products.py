@@ -11,10 +11,8 @@ import logging
 from pathlib import Path
 from typing import Optional
 
-from coinbase.rest import RESTClient
-
+from core.exchange import Exchange, ExchangeError
 from models.types import ProductSpec
-from utils.validators import sanitize_error_message
 
 logger = logging.getLogger(__name__)
 
@@ -28,20 +26,18 @@ class ProductCatalog:
     @classmethod
     def load(
         cls,
-        rest_client: Optional[RESTClient],
+        exchange: Optional[Exchange],
         product_ids: list[str],
         fallback_path: Path,
     ) -> "ProductCatalog":
         specs: dict[str, ProductSpec] = {}
 
-        if rest_client is not None:
+        if exchange is not None:
             for product_id in product_ids:
                 try:
-                    specs[product_id] = ProductSpec.parse(product_id, rest_client.get_product(product_id))
-                except Exception as e:
-                    logger.warning(
-                        f"⚠️ Live spec lookup failed for {product_id}: {sanitize_error_message(e)}"
-                    )
+                    specs[product_id] = exchange.get_product_spec(product_id)
+                except (ExchangeError, ValueError) as e:
+                    logger.warning(f"⚠️ Live spec lookup failed for {product_id}: {e}")
 
         missing = [p for p in product_ids if p not in specs]
         if missing and fallback_path.exists():

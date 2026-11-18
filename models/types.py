@@ -6,7 +6,7 @@ All money / size values are Decimal end-to-end to avoid float rounding.
 
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Literal, Optional, TypedDict
+from typing import Literal, Optional
 
 # Terminal order states on Coinbase Advanced Trade
 TERMINAL_STATUSES = frozenset({'FILLED', 'CANCELLED', 'EXPIRED', 'FAILED'})
@@ -62,14 +62,6 @@ class ProductSpec:
     def accepts_new_orders(self) -> bool:
         online = self.status.lower() in ('', 'online')
         return online and not (self.trading_disabled or self.is_disabled or self.cancel_only)
-
-
-class OrderResult(TypedDict):
-    """Result of an order placement attempt."""
-    success: bool
-    order_id: Optional[str]
-    client_order_id: Optional[str]
-    error_message: Optional[str]
 
 
 @dataclass

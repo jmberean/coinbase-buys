@@ -20,6 +20,7 @@ from pathlib import Path
 from coinbase.rest import RESTClient
 
 from config.settings import ConfigurationError, load_all_config
+from core.exchange import CoinbaseExchange, Exchange
 from core.market_data import MarketDataProvider
 from core.order_manager import TradingEngine
 from core.products import ProductCatalog
@@ -40,33 +41,12 @@ def _handle_signal(signum, frame):
     stop_event.set()
 
 
-def get_usd_available(rest_client: RESTClient) -> Decimal:
-    """Sum available USD across all paginated accounts. Raises on failure."""
-    total = Decimal('0')
-    found = False
-    cursor = None
-    while True:
-        resp = rest_client.get_accounts(limit=250, cursor=cursor)
-        for account in getattr(resp, 'accounts', None) or []:
-            if getattr(account, 'currency', None) == 'USD':
-                bal = account.available_balance
-                value = bal['value'] if isinstance(bal, dict) else bal.value
-                total += Decimal(str(value))
-                found = True
-        cursor = getattr(resp, 'cursor', None)
-        if not getattr(resp, 'has_next', False) or not cursor:
-            break
-    if not found:
-        raise RuntimeError("No USD account found")
-    return total
-
-
-def perform_health_checks(rest_client: RESTClient, portfolio: PortfolioConfig, catalog: ProductCatalog) -> bool:
+def perform_health_checks(exchange: Exchange, portfolio: PortfolioConfig, catalog: ProductCatalog) -> bool:
     """Fail-closed pre-flight checks: any check that cannot complete aborts."""
     logger.info("🏥 Performing health checks...")
 
     try:
-        usd = get_usd_available(rest_client)
+        usd = exchange.usd_available()
     except Exception as e:
         logger.error(f"❌ Could not verify USD balance: {sanitize_error_message(e)}")
         return False
@@ -150,22 +130,23 @@ def main() -> int:
             rate_limit_headers=True,
             timeout=10,
         )
+        exchange = CoinbaseExchange(rest_client, config['trading'].min_api_interval)
 
-        catalog = ProductCatalog.load(rest_client, products, PRODUCT_SPECS_FALLBACK)
+        catalog = ProductCatalog.load(exchange, products, PRODUCT_SPECS_FALLBACK)
 
-        if safety.enable_health_checks and not perform_health_checks(rest_client, portfolio, catalog):
+        if safety.enable_health_checks and not perform_health_checks(exchange, portfolio, catalog):
             logger.error("❌ Health checks failed, aborting")
             return 1
 
         market_data = MarketDataProvider(
-            rest_client, config['api'].api_key, config['api'].api_secret,
+            exchange, config['api'].api_key, config['api'].api_secret,
             products, config['websocket'],
         )
         market_data.start()
         market_data.wait_for_data(timeout=config['websocket'].connection_timeout)
 
         engine = TradingEngine(
-            rest_client=rest_client,
+            exchange=exchange,
             market_data=market_data,
             catalog=catalog,
             config=config['trading'],

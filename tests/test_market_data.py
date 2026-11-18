@@ -5,6 +5,7 @@ import time
 import unittest
 from decimal import Decimal as D
 
+from core.exchange import CoinbaseExchange
 from core.market_data import MarketDataProvider, OrderStore
 from models.types import WebSocketConfig
 from tests.fakes import FakeRestClient
@@ -39,7 +40,7 @@ USER_UPDATE = {
 
 
 def provider(rest=None, freshness=60):
-    return MarketDataProvider(rest or FakeRestClient(), 'k' * 20, 's' * 20, [PID],
+    return MarketDataProvider(CoinbaseExchange(rest or FakeRestClient(), 0), 'k' * 20, 's' * 20, [PID],
                               WebSocketConfig(5, freshness, 15))
 
 

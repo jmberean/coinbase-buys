@@ -8,6 +8,7 @@ import threading
 import unittest
 from decimal import Decimal
 
+from core.exchange import CoinbaseExchange
 from core.market_data import MarketDataProvider
 from core.order_manager import TradingEngine, size_for_quote
 from core.products import ProductCatalog
@@ -23,6 +24,7 @@ SPEC = ProductSpec.parse(PID, SPEC_FIELDS)
 
 
 def make(exchange, max_time=3.0, threshold='99'):
+    exchange = CoinbaseExchange(exchange, 0)
     md = MarketDataProvider(exchange, 'k' * 20, 's' * 20, [PID],
                             WebSocketConfig(5, 60, 15))
     set_book(md, '100.00', '100.10')

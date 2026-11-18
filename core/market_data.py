@@ -20,8 +20,9 @@ from collections import defaultdict
 from decimal import Decimal
 from typing import Optional, Tuple
 
-from coinbase.rest import RESTClient
 from coinbase.websocket import WSClient
+
+from core.exchange import Exchange, ExchangeError
 
 from models.types import TERMINAL_STATUSES, OrderFill, WebSocketConfig
 from utils.validators import sanitize_error_message, validate_market_data
@@ -75,13 +76,13 @@ class MarketDataProvider:
 
     def __init__(
         self,
-        rest_client: RESTClient,
+        exchange: Exchange,
         api_key: str,
         api_secret: str,
         products: list[str],
         config: WebSocketConfig,
     ):
-        self.rest_client = rest_client
+        self.exchange = exchange
         self.api_key = api_key
         self.api_secret = api_secret
         self.products = list(products)
@@ -272,18 +273,13 @@ class MarketDataProvider:
 
     def _get_rest_market_data(self, product_id: str) -> Tuple[Optional[Decimal], Optional[Decimal], bool]:
         try:
-            response = self.rest_client.get_best_bid_ask(product_ids=[product_id])
-            for pb in getattr(response, 'pricebooks', None) or []:
-                pb = pb.to_dict() if hasattr(pb, 'to_dict') else pb
-                if pb.get('product_id') != product_id or not pb.get('bids') or not pb.get('asks'):
-                    continue
-                bid = Decimal(str(pb['bids'][0]['price']))
-                ask = Decimal(str(pb['asks'][0]['price']))
-                if validate_market_data(bid, ask)[0]:
-                    return bid, ask, True
-        except Exception as e:
-            logger.warning(f"⚠️ REST market data failed for {product_id}: {sanitize_error_message(e)}")
-        return None, None, False
+            quote = self.exchange.best_bid_ask(product_id)
+        except ExchangeError as e:
+            logger.warning(f"⚠️ REST market data failed for {product_id}: {e}")
+            quote = None
+        if quote is None:
+            return None, None, False
+        return quote[0], quote[1], True
 
     def wait_for_data(self, timeout: float) -> bool:
         """Wait until every product has a populated book."""

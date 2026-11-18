@@ -21,41 +21,23 @@ import uuid
 from decimal import ROUND_DOWN, Decimal
 from typing import Optional
 
-from coinbase.rest import RESTClient
-
+from core.exchange import Exchange, ExchangeError, OrderSnapshot, PlaceResult
 from core.market_data import MarketDataProvider
 from core.products import ProductCatalog
 from models.types import (
     TERMINAL_STATUSES,
     CircuitBreakerConfig,
-    OrderResult,
+    OrderFill,
     ProductSpec,
     TradeResult,
     TradingConfig,
 )
 from strategies.limit_price import DEFAULT_STRATEGY, PricingStrategy
-from utils.validators import sanitize_error_message, validate_order_size
+from utils.validators import validate_order_size
 
 logger = logging.getLogger(__name__)
 
 HUNDRED = Decimal('100')
-
-
-class RateLimiter:
-    """Thread-safe minimum spacing between private REST calls."""
-
-    def __init__(self, min_interval: float):
-        self.min_interval = min_interval
-        self._lock = threading.Lock()
-        self._next_allowed = 0.0
-
-    def wait(self) -> None:
-        with self._lock:
-            now = time.monotonic()
-            delay = self._next_allowed - now
-            self._next_allowed = max(now, self._next_allowed) + self.min_interval
-        if delay > 0:
-            time.sleep(delay)
 
 
 def size_for_quote(quote: Decimal, price: Decimal, size_increment: Decimal) -> Decimal:
@@ -64,19 +46,17 @@ def size_for_quote(quote: Decimal, price: Decimal, size_increment: Decimal) -> D
 
 
 class OrderClient:
-    """REST order operations with rate limiting and ambiguity handling."""
+    """Order operations on top of an Exchange, with ambiguity handling and fill tracking."""
 
     def __init__(
         self,
-        rest_client: RESTClient,
+        exchange: Exchange,
         market_data: MarketDataProvider,
-        rate_limiter: RateLimiter,
         run_prefix: str,
         dry_run: bool,
     ):
-        self.rest = rest_client
+        self.exchange = exchange
         self.market_data = market_data
-        self.rate_limiter = rate_limiter
         self.run_prefix = run_prefix
         self.dry_run = dry_run
 
@@ -89,101 +69,61 @@ class OrderClient:
         base_size: Decimal,
         limit_price: Decimal,
         client_order_id: str,
-    ) -> OrderResult:
+    ) -> PlaceResult:
         if self.dry_run:
             order_id = f"dry-run-{uuid.uuid4()}"
             logger.info(f"    🧪 DRY RUN: post-only buy {base_size} @ {limit_price}")
             # Simulate an immediate full fill
             self.market_data.orders.update(order_id, 'FILLED', base_size, base_size * limit_price)
-            return {'success': True, 'order_id': order_id,
-                    'client_order_id': client_order_id, 'error_message': None}
+            return PlaceResult(order_id=order_id)
 
         try:
-            self.rate_limiter.wait()
-            response = self.rest.limit_order_gtc_buy(
-                client_order_id=client_order_id,
-                product_id=product_id,
-                base_size=str(base_size),
-                limit_price=str(limit_price),
-                post_only=True,
-            )
-        except Exception as e:
+            return self.exchange.place_post_only_buy(client_order_id, product_id, base_size, limit_price)
+        except ExchangeError as e:
             # Ambiguous: the order may or may not exist on the exchange
-            err = sanitize_error_message(e)
-            logger.warning(f"    ⚠️ Placement request errored ({err}); checking whether it landed")
+            logger.warning(f"    ⚠️ Placement request errored ({e}); checking whether it landed")
             existing = self.find_open_order_by_client_id(product_id, client_order_id)
             if existing:
                 logger.info(f"    ✅ Order did land on the exchange: {existing}")
-                return {'success': True, 'order_id': existing,
-                        'client_order_id': client_order_id, 'error_message': None}
-            return {'success': False, 'order_id': None,
-                    'client_order_id': client_order_id, 'error_message': err}
-
-        if getattr(response, 'success', False):
-            sr = response.success_response or {}
-            order_id = sr.get('order_id') if isinstance(sr, dict) else getattr(sr, 'order_id', None)
-            order_id = order_id or getattr(response, 'order_id', None)
-            return {'success': True, 'order_id': order_id,
-                    'client_order_id': client_order_id, 'error_message': None}
-
-        err = getattr(response, 'error_response', None) or getattr(response, 'failure_reason', None)
-        return {'success': False, 'order_id': None, 'client_order_id': client_order_id,
-                'error_message': sanitize_error_message(err or 'Unknown error')}
+                return PlaceResult(order_id=existing)
+            return PlaceResult(order_id=None, error=str(e))
 
     def find_open_order_by_client_id(self, product_id: str, client_order_id: str) -> Optional[str]:
         for order in self.list_open_orders([product_id]):
-            if getattr(order, 'client_order_id', None) == client_order_id:
+            if order.client_order_id == client_order_id:
                 return order.order_id
         return None
 
-    def list_open_orders(self, product_ids: list[str]) -> list:
-        orders: list = []
-        cursor = None
+    def list_open_orders(self, product_ids: list[str]) -> list[OrderSnapshot]:
         try:
-            while True:
-                self.rate_limiter.wait()
-                resp = self.rest.list_orders(
-                    product_ids=product_ids, order_status=["OPEN"], limit=250, cursor=cursor
-                )
-                orders.extend(getattr(resp, 'orders', None) or [])
-                cursor = getattr(resp, 'cursor', None)
-                if not getattr(resp, 'has_next', False) or not cursor:
-                    return orders
-        except Exception as e:
-            logger.warning(f"⚠️ Listing open orders failed: {sanitize_error_message(e)}")
-            return orders
+            return self.exchange.list_open_orders(product_ids)
+        except ExchangeError as e:
+            logger.warning(f"⚠️ Listing open orders failed: {e}")
+            return []
 
     def cancel(self, order_ids: list[str]) -> bool:
         order_ids = [o for o in order_ids if o and not o.startswith('dry-run-')]
         if not order_ids:
             return True
         try:
-            self.rate_limiter.wait()
-            self.rest.cancel_orders(order_ids=order_ids)
+            self.exchange.cancel_orders(order_ids)
             return True
-        except Exception as e:
-            logger.warning(f"⚠️ Cancel failed for {order_ids}: {sanitize_error_message(e)}")
+        except ExchangeError as e:
+            logger.warning(f"⚠️ Cancel failed for {order_ids}: {e}")
             return False
 
-    def refresh_order(self, order_id: str):
+    def refresh_order(self, order_id: str) -> Optional[OrderFill]:
         """Fetch an order via REST and merge it into the order store."""
         if order_id.startswith('dry-run-'):
             return self.market_data.orders.get(order_id)
         try:
-            self.rate_limiter.wait()
-            resp = self.rest.get_order(order_id=order_id)
-            o = getattr(resp, 'order', None)
-            if o is None:
-                return self.market_data.orders.get(order_id)
-            return self.market_data.orders.update(
-                order_id,
-                getattr(o, 'status', None),
-                Decimal(str(getattr(o, 'filled_size', None) or '0')),
-                Decimal(str(getattr(o, 'filled_value', None) or '0')),
-            )
-        except Exception as e:
-            logger.warning(f"⚠️ Order status check failed: {sanitize_error_message(e)}")
+            snap = self.exchange.get_order(order_id)
+        except ExchangeError as e:
+            logger.warning(f"⚠️ Order status check failed: {e}")
+            snap = None
+        if snap is None:
             return self.market_data.orders.get(order_id)
+        return self.market_data.orders.update(order_id, snap.status, snap.filled_size, snap.filled_value)
 
 
 class TradingEngine:
@@ -191,7 +131,7 @@ class TradingEngine:
 
     def __init__(
         self,
-        rest_client: RESTClient,
+        exchange: Exchange,
         market_data: MarketDataProvider,
         catalog: ProductCatalog,
         config: TradingConfig,
@@ -209,10 +149,7 @@ class TradingEngine:
         self.dry_run = dry_run
 
         self.run_prefix = f"cbb-{uuid.uuid4().hex[:8]}"
-        self.orders = OrderClient(
-            rest_client, market_data, RateLimiter(config.min_api_interval),
-            self.run_prefix, dry_run,
-        )
+        self.orders = OrderClient(exchange, market_data, self.run_prefix, dry_run)
 
     # ------------------------------------------------------------------ helpers
 
@@ -326,8 +263,8 @@ class TradingEngine:
             client_id = self.orders.new_client_order_id()
             result = self.orders.place_post_only_buy(product_id, base_size, limit_price, client_id)
 
-            if result['success'] and result['order_id']:
-                current = result['order_id']
+            if result.success:
+                current = result.order_id
                 current_price = limit_price
                 placed_at = time.time()
                 my_orders.append(current)
@@ -335,7 +272,7 @@ class TradingEngine:
                 post_only_failures = order_failures = 0
                 continue
 
-            err = result['error_message'] or 'Unknown error'
+            err = result.error or 'Unknown error'
             if 'POST_ONLY' in err or 'post only' in err.lower():
                 # Book moved between read and placement; just retry with fresh data
                 post_only_failures += 1
@@ -390,10 +327,8 @@ class TradingEngine:
         if self.dry_run:
             return
         open_orders = self.orders.list_open_orders(product_ids)
-        mine = [
-            o.order_id for o in open_orders
-            if str(getattr(o, 'client_order_id', '')).startswith(self.run_prefix)
-        ]
+        mine = [o.order_id for o in open_orders
+                if (o.client_order_id or '').startswith(self.run_prefix)]
         if not mine:
             return
         logger.info(f"🧹 Cancelling {len(mine)} open order(s) from this run...")
