@@ -287,7 +287,7 @@ coinbase-buys/
 │   └── config.yaml             # Trading settings (EDIT THIS)
 │
 ├── core/                        # Core trading logic
-│   ├── precision.py            # Live product specs & increments
+│   ├── products.py             # Live product specs (typed, Decimal)
 │   ├── market_data.py          # WebSocket order books, order updates, watchdog
 │   └── order_manager.py        # Order placement, fill accounting, execution
 │

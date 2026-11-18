@@ -64,10 +64,8 @@ def validate_order_size(
     """Validate an order against Coinbase min/max size limits."""
     issues: list[str] = []
 
-    base_min = Decimal(product_spec['base_min_size'])
-    base_max = Decimal(product_spec['base_max_size'])
-    quote_min = Decimal(product_spec['quote_min_size'])
-    quote_max = Decimal(product_spec['quote_max_size'])
+    base_min, base_max = product_spec.base_min_size, product_spec.base_max_size
+    quote_min, quote_max = product_spec.quote_min_size, product_spec.quote_max_size
 
     if base_size <= 0 or base_size < base_min:
         issues.append(f"{product_id}: base size {base_size} is below minimum {base_min}")

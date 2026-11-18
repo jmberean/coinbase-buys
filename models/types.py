@@ -18,23 +18,50 @@ OrderStatus = Literal[
 PricingStrategy = Literal['join-bid', 'below-ask']
 
 
-class PrecisionData(TypedDict):
-    """Increments used to round orders for a trading pair."""
-    price_increment: Decimal
-    size_increment: Decimal
-
-
-class ProductSpec(TypedDict):
-    """Product specification (loaded live from Coinbase, JSON file as fallback)."""
+@dataclass(frozen=True)
+class ProductSpec:
+    """Trading rules for one product, parsed once into exact Decimals."""
     product_id: str
     status: str
-    base_min_size: str
-    base_max_size: str
-    quote_min_size: str
-    quote_max_size: str
-    base_increment: str
-    quote_increment: str
-    price_increment: str
+    base_min_size: Decimal
+    base_max_size: Decimal
+    quote_min_size: Decimal
+    quote_max_size: Decimal
+    base_increment: Decimal
+    quote_increment: Decimal
+    price_increment: Decimal
+    trading_disabled: bool = False
+    is_disabled: bool = False
+    cancel_only: bool = False
+
+    DECIMAL_FIELDS = (
+        'base_min_size', 'base_max_size', 'quote_min_size', 'quote_max_size',
+        'base_increment', 'quote_increment', 'price_increment',
+    )
+    FLAG_FIELDS = ('trading_disabled', 'is_disabled', 'cancel_only')
+
+    @classmethod
+    def parse(cls, product_id: str, source) -> "ProductSpec":
+        """Build from a dict (JSON file) or an object with attributes (SDK response)."""
+        def get(name, default=None):
+            if isinstance(source, dict):
+                return source.get(name, default)
+            return getattr(source, name, default)
+
+        missing = [f for f in cls.DECIMAL_FIELDS if get(f) in (None, '')]
+        if missing:
+            raise ValueError(f"{product_id} spec is missing {', '.join(missing)}")
+        return cls(
+            product_id=product_id,
+            status=str(get('status') or ''),
+            **{f: Decimal(str(get(f))) for f in cls.DECIMAL_FIELDS},
+            **{f: bool(get(f, False)) for f in cls.FLAG_FIELDS},
+        )
+
+    @property
+    def accepts_new_orders(self) -> bool:
+        online = self.status.lower() in ('', 'online')
+        return online and not (self.trading_disabled or self.is_disabled or self.cancel_only)
 
 
 class OrderResult(TypedDict):

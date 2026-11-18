@@ -22,7 +22,7 @@ from coinbase.rest import RESTClient
 from config.settings import ConfigurationError, load_all_config
 from core.market_data import MarketDataProvider
 from core.order_manager import TradingEngine
-from core.precision import ProductCatalog
+from core.products import ProductCatalog
 from models.types import PortfolioConfig, TradeResult, TradingSummary
 from utils.logging import setup_logger
 from utils.validators import register_secret, sanitize_error_message
@@ -80,12 +80,8 @@ def perform_health_checks(rest_client: RESTClient, portfolio: PortfolioConfig, c
         if not spec:
             logger.error(f"❌ No product spec for {product_id}")
             return False
-        status = str(spec.get('status', '')).lower()
-        if status and status != 'online':
-            logger.error(f"❌ {product_id} is not online (status: {status})")
-            return False
-        if spec.get('trading_disabled') or spec.get('is_disabled') or spec.get('cancel_only'):
-            logger.error(f"❌ {product_id} is not accepting new orders")
+        if not spec.accepts_new_orders:
+            logger.error(f"❌ {product_id} is not accepting new orders (status: {spec.status or 'unknown'})")
             return False
 
     logger.info(f"✅ All {len(portfolio.allocation)} products are tradeable")

@@ -24,12 +24,11 @@ from typing import Optional
 from coinbase.rest import RESTClient
 
 from core.market_data import MarketDataProvider
-from core.precision import ProductCatalog
+from core.products import ProductCatalog
 from models.types import (
     TERMINAL_STATUSES,
     CircuitBreakerConfig,
     OrderResult,
-    PrecisionData,
     ProductSpec,
     TradeResult,
     TradingConfig,
@@ -243,8 +242,7 @@ class TradingEngine:
         logger.info(f"⚡ {product_id}: buying ${quote_amount} (post-only)")
         start = time.time()
         target = Decimal(quote_amount)
-        precision: PrecisionData = self.catalog.precision(product_id)
-        quote_inc = Decimal(spec.get('quote_increment') or '0.01')
+        quote_inc = spec.quote_increment
 
         my_orders: list[str] = []
         current: Optional[str] = None
@@ -304,7 +302,7 @@ class TradingEngine:
                 self.market_data.wait_for_update(product_id, 0.5)
                 continue
 
-            priced = self.pricing_strategy.calculate(bid, ask, precision['price_increment'])
+            priced = self.pricing_strategy.calculate(bid, ask, spec.price_increment)
             if not priced:
                 stop_reason = "no valid maker price"
                 break
@@ -312,7 +310,7 @@ class TradingEngine:
 
             _, filled_value = self._filled(my_orders)
             remaining = ((target - filled_value) / quote_inc).to_integral_value(ROUND_DOWN) * quote_inc
-            base_size = size_for_quote(remaining, limit_price, precision['size_increment'])
+            base_size = size_for_quote(remaining, limit_price, spec.base_increment)
             order_quote = base_size * limit_price
 
             valid, issues = validate_order_size(product_id, order_quote, base_size, spec)

@@ -10,21 +10,16 @@ from decimal import Decimal
 
 from core.market_data import MarketDataProvider
 from core.order_manager import TradingEngine, size_for_quote
-from core.precision import ProductCatalog
-from models.types import CircuitBreakerConfig, TradingConfig, WebSocketConfig
+from core.products import ProductCatalog
+from models.types import CircuitBreakerConfig, ProductSpec, TradingConfig, WebSocketConfig
 from strategies.limit_price import TopOfBookStrategy
 from utils.validators import redact, register_secret
 
-from tests.fakes import FakeRestClient as FakeExchange
+from tests.fakes import SPEC_FIELDS, FakeRestClient as FakeExchange
 
 D = Decimal
 PID = 'ETH-USD'
-SPEC = {
-    'product_id': PID, 'status': 'online',
-    'base_min_size': '0.00000001', 'base_max_size': '1000',
-    'quote_min_size': '1', 'quote_max_size': '1000000',
-    'base_increment': '0.00000001', 'quote_increment': '0.01', 'price_increment': '0.01',
-}
+SPEC = ProductSpec.parse(PID, SPEC_FIELDS)
 
 
 def make(exchange, max_time=3.0, threshold='99'):
@@ -166,6 +161,21 @@ class UnitTests(unittest.TestCase):
             price, _ = s.calculate(D(bid), D(ask), D('0.01'))
             self.assertLess(price, D(ask))
             self.assertEqual(price % D('0.01'), 0)
+
+    def test_bundled_spec_file_parses(self):
+        import json
+        from pathlib import Path
+        data = json.loads(Path('data/coinbase_product_specs.json').read_text())
+        for pid, raw in data.items():
+            spec = ProductSpec.parse(pid, raw)
+            self.assertGreater(spec.price_increment, 0)
+            self.assertTrue(spec.accepts_new_orders)
+
+    def test_spec_flags_block_trading(self):
+        self.assertFalse(ProductSpec.parse(PID, dict(SPEC_FIELDS, cancel_only=True)).accepts_new_orders)
+        self.assertFalse(ProductSpec.parse(PID, dict(SPEC_FIELDS, status='offline')).accepts_new_orders)
+        with self.assertRaises(ValueError):
+            ProductSpec.parse(PID, {'status': 'online'})
 
     def test_redaction(self):
         pem = "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIabcdefghijklmnopqrstuvwxyz0123456789\n-----END EC PRIVATE KEY-----\n"
