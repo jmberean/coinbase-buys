@@ -8,6 +8,12 @@ from typing import Optional
 
 from models.types import ProductSpec
 
+# Coinbase rejects orders under $1. Order sizes are rounded *down* to the coin's
+# size step so we never overspend, which turns a $1.00 order into ~$0.9994 - so
+# each coin needs at least $1.01 to stay above the exchange minimum.
+MIN_ORDER_USD = Decimal('1.01')
+MIN_ORDER_HINT = "Coinbase's $1 minimum plus a cent for rounding"
+
 
 def validate_portfolio_allocation(
     allocation: dict[str, Decimal],
@@ -37,7 +43,7 @@ def validate_portfolio_allocation(
 def validate_investment_amount(
     total_investment: Decimal,
     allocation: dict[str, Decimal],
-    min_per_asset: Decimal = Decimal('1'),
+    min_per_asset: Decimal = MIN_ORDER_USD,
 ) -> tuple[bool, list[str]]:
     """Validate total investment and per-asset minimums."""
     issues: list[str] = []

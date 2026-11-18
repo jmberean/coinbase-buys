@@ -1,10 +1,14 @@
 """Pure helpers for turning what the user typed into exact USD amounts."""
 
+import sys
 from decimal import ROUND_DOWN, Decimal, InvalidOperation
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from utils.validators import MIN_ORDER_USD as MIN_ORDER  # noqa: E402  (shared with the bot)
 
 CENT = Decimal("0.01")
 HUNDRED = Decimal("100")
-MIN_ORDER = Decimal("1")
 
 
 def parse_money(text: str) -> Decimal:
@@ -58,7 +62,7 @@ def validate_total(text: str):
     except InvalidOperation:
         return None, "Enter the total to spend"
     if total < MIN_ORDER:
-        return None, "Total must be at least $1.00"
+        return None, f"Total must be at least ${MIN_ORDER}"
     if total != total.quantize(CENT):
         return None, "Total: use at most 2 decimals"
     return total, None

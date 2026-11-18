@@ -58,7 +58,7 @@ class ConfigTests(unittest.TestCase):
         p = self.write('o.yaml', "amounts:\n  BTC-USD: 0.5\n  eth: 5\n")
         with self.assertRaises(ConfigurationError) as cm:
             load_portfolio_config(p)
-        self.assertIn('below the $1.00 minimum', str(cm.exception))
+        self.assertIn('below the $1.01 minimum', str(cm.exception))
         self.assertIn('Invalid product ID', str(cm.exception))
 
     def test_trading_defaults(self):

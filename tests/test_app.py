@@ -136,6 +136,13 @@ class AppModeTests(unittest.TestCase):
         amounts, errors = self.app.parse_order()
         self.assertIn("ETH: 5% of $10.00 is $0.50", errors[0])
 
+    def test_one_dollar_is_below_the_working_minimum(self):
+        self.set_values("1.00", "1.01")
+        amounts, errors = self.app.parse_order()
+        self.assertIn("BTC: minimum is $1.01 per coin", errors[0])
+        self.set_values("1.01", "1.01")
+        self.assertEqual(self.app.parse_order()[1], [])
+
     def test_balance_is_shown_minus_fee(self):
         self.app.on_balance({"usd_available": "100.00", "maker_fee_rate": "0.004"})
         self.assertEqual(self.app.spendable, D('99.60'))

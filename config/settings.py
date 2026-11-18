@@ -25,6 +25,8 @@ from models.types import (
     WebSocketConfig,
 )
 from utils.validators import (
+    MIN_ORDER_HINT,
+    MIN_ORDER_USD,
     validate_api_credentials,
     validate_investment_amount,
     validate_portfolio_allocation,
@@ -108,8 +110,8 @@ def _load_amounts(raw: dict) -> PortfolioConfig:
 
     issues = validate_portfolio_allocation(allocation)[1]
     for pid, amt in amounts.items():
-        if amt < Decimal('1'):
-            issues.append(f"{pid} amount ${amt} is below the $1.00 minimum")
+        if amt < MIN_ORDER_USD:
+            issues.append(f"{pid} amount ${amt} is below the ${MIN_ORDER_USD} minimum ({MIN_ORDER_HINT})")
     if issues:
         raise ConfigurationError("Order validation failed:\n" + "\n".join(f"  - {i}" for i in issues))
     return PortfolioConfig(allocation=allocation, total_investment=total, amounts=amounts)

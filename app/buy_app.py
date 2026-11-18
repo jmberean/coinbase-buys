@@ -470,7 +470,8 @@ class BuyApp:
             elif value <= 0:
                 errors.append(f"{symbol}: must be more than 0")
             elif not pct_mode and value < MIN_ORDER:
-                errors.append(f"{symbol}: minimum is $1.00")
+                errors.append(f"{symbol}: minimum is ${MIN_ORDER} per coin "
+                              "(Coinbase's $1 minimum + a cent for rounding)")
             entries.append((row, f"{symbol}-USD", value))
 
         if not entries and not errors:
@@ -490,7 +491,7 @@ class BuyApp:
             amt = amounts[row]
             if amt < MIN_ORDER:
                 errors.append(f"{pid.removesuffix('-USD')}: {fmt_number(pct)}% of ${total:.2f} "
-                              f"is ${amt:.2f} — minimum is $1.00")
+                              f"is ${amt:.2f} — minimum is ${MIN_ORDER} per coin")
             result[pid] = amt
         return result, errors
 
