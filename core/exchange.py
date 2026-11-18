@@ -6,8 +6,10 @@ the code never touches raw SDK objects. Transport-level failures are raised as
 ExchangeError with secrets already redacted.
 """
 
+import logging
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Optional, Protocol
@@ -16,6 +18,8 @@ from coinbase.rest import RESTClient
 
 from models.types import ProductSpec
 from utils.validators import sanitize_error_message, validate_market_data
+
+logger = logging.getLogger(__name__)
 
 
 class ExchangeError(Exception):
@@ -170,3 +174,43 @@ class CoinbaseExchange:
     def cancel_orders(self, order_ids: list[str]) -> None:
         if order_ids:
             self._call(self.rest.cancel_orders, order_ids=order_ids)
+
+
+class SimulatedExchange:
+    """
+    Dry-run exchange: reads (specs, balance, prices) go to the real exchange;
+    orders are never sent - each one is recorded as immediately filled.
+    """
+
+    def __init__(self, real: Exchange):
+        self.real = real
+        self._orders: dict[str, OrderSnapshot] = {}
+        self._lock = threading.Lock()
+
+    def get_product_spec(self, product_id: str) -> ProductSpec:
+        return self.real.get_product_spec(product_id)
+
+    def usd_available(self) -> Decimal:
+        return self.real.usd_available()
+
+    def best_bid_ask(self, product_id: str) -> Optional[tuple[Decimal, Decimal]]:
+        return self.real.best_bid_ask(product_id)
+
+    def place_post_only_buy(self, client_order_id: str, product_id: str,
+                            base_size: Decimal, limit_price: Decimal) -> PlaceResult:
+        order_id = f"dry-run-{uuid.uuid4()}"
+        logger.info(f"    🧪 DRY RUN: post-only buy {product_id} {base_size} @ {limit_price}")
+        with self._lock:
+            self._orders[order_id] = OrderSnapshot(
+                order_id, client_order_id, 'FILLED', base_size, base_size * limit_price)
+        return PlaceResult(order_id=order_id)
+
+    def get_order(self, order_id: str) -> Optional[OrderSnapshot]:
+        with self._lock:
+            return self._orders.get(order_id)
+
+    def list_open_orders(self, product_ids: list[str]) -> list[OrderSnapshot]:
+        return []  # simulated orders fill immediately
+
+    def cancel_orders(self, order_ids: list[str]) -> None:
+        return None

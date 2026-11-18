@@ -53,12 +53,10 @@ class OrderClient:
         exchange: Exchange,
         market_data: MarketDataProvider,
         run_prefix: str,
-        dry_run: bool,
     ):
         self.exchange = exchange
         self.market_data = market_data
         self.run_prefix = run_prefix
-        self.dry_run = dry_run
 
     def new_client_order_id(self) -> str:
         return f"{self.run_prefix}-{uuid.uuid4().hex[:20]}"
@@ -70,13 +68,6 @@ class OrderClient:
         limit_price: Decimal,
         client_order_id: str,
     ) -> PlaceResult:
-        if self.dry_run:
-            order_id = f"dry-run-{uuid.uuid4()}"
-            logger.info(f"    🧪 DRY RUN: post-only buy {base_size} @ {limit_price}")
-            # Simulate an immediate full fill
-            self.market_data.orders.update(order_id, 'FILLED', base_size, base_size * limit_price)
-            return PlaceResult(order_id=order_id)
-
         try:
             return self.exchange.place_post_only_buy(client_order_id, product_id, base_size, limit_price)
         except ExchangeError as e:
@@ -102,7 +93,7 @@ class OrderClient:
             return []
 
     def cancel(self, order_ids: list[str]) -> bool:
-        order_ids = [o for o in order_ids if o and not o.startswith('dry-run-')]
+        order_ids = [o for o in order_ids if o]
         if not order_ids:
             return True
         try:
@@ -114,8 +105,6 @@ class OrderClient:
 
     def refresh_order(self, order_id: str) -> Optional[OrderFill]:
         """Fetch an order via REST and merge it into the order store."""
-        if order_id.startswith('dry-run-'):
-            return self.market_data.orders.get(order_id)
         try:
             snap = self.exchange.get_order(order_id)
         except ExchangeError as e:
@@ -138,7 +127,6 @@ class TradingEngine:
         circuit_breaker_config: CircuitBreakerConfig,
         stop_event: threading.Event,
         pricing_strategy: PricingStrategy = DEFAULT_STRATEGY,
-        dry_run: bool = False,
     ):
         self.market_data = market_data
         self.catalog = catalog
@@ -146,10 +134,9 @@ class TradingEngine:
         self.breakers = circuit_breaker_config
         self.stop_event = stop_event
         self.pricing_strategy = pricing_strategy
-        self.dry_run = dry_run
 
         self.run_prefix = f"cbb-{uuid.uuid4().hex[:8]}"
-        self.orders = OrderClient(exchange, market_data, self.run_prefix, dry_run)
+        self.orders = OrderClient(exchange, market_data, self.run_prefix)
 
     # ------------------------------------------------------------------ helpers
 
@@ -324,8 +311,6 @@ class TradingEngine:
 
     def cleanup_open_orders(self, product_ids: list[str]) -> None:
         """Cancel every open order this run created (identified by client_order_id prefix)."""
-        if self.dry_run:
-            return
         open_orders = self.orders.list_open_orders(product_ids)
         mine = [o.order_id for o in open_orders
                 if (o.client_order_id or '').startswith(self.run_prefix)]

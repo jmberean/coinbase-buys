@@ -20,7 +20,7 @@ from pathlib import Path
 from coinbase.rest import RESTClient
 
 from config.settings import ConfigurationError, load_all_config
-from core.exchange import CoinbaseExchange, Exchange
+from core.exchange import CoinbaseExchange, Exchange, SimulatedExchange
 from core.market_data import MarketDataProvider
 from core.order_manager import TradingEngine
 from core.products import ProductCatalog
@@ -130,7 +130,9 @@ def main() -> int:
             rate_limit_headers=True,
             timeout=10,
         )
-        exchange = CoinbaseExchange(rest_client, config['trading'].min_api_interval)
+        exchange: Exchange = CoinbaseExchange(rest_client, config['trading'].min_api_interval)
+        if safety.dry_run:
+            exchange = SimulatedExchange(exchange)
 
         catalog = ProductCatalog.load(exchange, products, PRODUCT_SPECS_FALLBACK)
 
@@ -152,7 +154,6 @@ def main() -> int:
             config=config['trading'],
             circuit_breaker_config=config['circuit_breaker'],
             stop_event=stop_event,
-            dry_run=safety.dry_run,
         )
         logger.info(f"🏁 Buying {len(products)} products concurrently (run id {engine.run_prefix})")
 

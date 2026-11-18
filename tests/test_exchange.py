@@ -4,7 +4,7 @@ import unittest
 from decimal import Decimal as D
 from types import SimpleNamespace
 
-from core.exchange import CoinbaseExchange, ExchangeError
+from core.exchange import CoinbaseExchange, ExchangeError, SimulatedExchange
 from tests.fakes import FakeRestClient
 from utils.validators import register_secret
 
@@ -66,6 +66,21 @@ class ExchangeAdapterTests(unittest.TestCase):
         spec = CoinbaseExchange(FakeRestClient(), 0).get_product_spec('ETH-USD')
         self.assertEqual(spec.price_increment, D('0.01'))
         self.assertTrue(spec.accepts_new_orders)
+
+
+class SimulatedExchangeTests(unittest.TestCase):
+
+    def test_orders_are_simulated_and_reads_pass_through(self):
+        rest = FakeRestClient()
+        sim = SimulatedExchange(CoinbaseExchange(rest, 0))
+        r = sim.place_post_only_buy('cid', 'ETH-USD', D('0.5'), D('100'))
+        self.assertEqual(rest.placed, [], "dry run must never send an order")
+        snap = sim.get_order(r.order_id)
+        self.assertEqual((snap.status, snap.filled_value), ('FILLED', D('50.0')))
+        self.assertEqual(sim.list_open_orders(['ETH-USD']), [])
+        self.assertEqual(sim.usd_available(), D('1000'))
+        sim.cancel_orders([r.order_id])
+        self.assertEqual(rest.cancelled, [])
 
 
 if __name__ == '__main__':
