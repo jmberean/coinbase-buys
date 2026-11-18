@@ -48,6 +48,19 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaises(ConfigurationError):
             load_portfolio_config(p)
 
+    def test_amounts_format(self):
+        p = self.write('o.yaml', "amounts:\n  BTC-USD: 25\n  ETH-USD: 10.50\n")
+        cfg = load_portfolio_config(p)
+        self.assertEqual(cfg.amounts, {'BTC-USD': D('25'), 'ETH-USD': D('10.50')})
+        self.assertEqual(cfg.total_investment, D('35.50'))
+
+    def test_amounts_format_rejects_small_and_bad_ids(self):
+        p = self.write('o.yaml', "amounts:\n  BTC-USD: 0.5\n  eth: 5\n")
+        with self.assertRaises(ConfigurationError) as cm:
+            load_portfolio_config(p)
+        self.assertIn('below the $1.00 minimum', str(cm.exception))
+        self.assertIn('Invalid product ID', str(cm.exception))
+
     def test_trading_defaults(self):
         p = self.write('c.yaml', "trading: {}\nsafety:\n  dry_run: true\n")
         cfg = load_trading_config(p)

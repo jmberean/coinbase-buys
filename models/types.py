@@ -126,9 +126,14 @@ class SafetyConfig:
 
 @dataclass
 class PortfolioConfig:
-    """Portfolio configuration."""
+    """Portfolio configuration: exact USD amount to buy per product."""
     allocation: dict[str, Decimal]
     total_investment: Decimal
+    amounts: dict[str, Decimal] = field(default_factory=dict)
+
+    def __post_init__(self):
+        if not self.amounts:
+            self.amounts = {p: self.total_investment * pct for p, pct in self.allocation.items()}
 
 
 @dataclass

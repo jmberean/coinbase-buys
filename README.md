@@ -117,6 +117,41 @@ COINBASE_API_SECRET=your_api_secret_here
 
 ---
 
+## 🖥️ Mac App (one-click buys)
+
+A small window where you list coins and USD amounts and click one button.
+
+```bash
+app/build_mac_app.sh          # installs ~/Applications/Crypto Buys.app
+```
+
+Open **Crypto Buys** from Finder or Spotlight, then drag it to the Dock to keep it there.
+
+- One row per coin (`BTC`, `ETH`, … - `-USD` is added for you) with a dollar amount (min $1)
+- **Test run** checkbox simulates everything with live prices but places no orders
+- **Buy** asks for confirmation before spending real money, then shows a live log
+- **Stop** cancels any open orders and exits cleanly
+- Your last order is remembered (`.last_order.json`, git-ignored)
+
+The app runs `main.py --portfolio <your order> --dry-run|--live` from this repo, so code changes
+apply without rebuilding. Rebuild only if you move the repo. Launcher errors go to
+`~/Library/Logs/CryptoBuys.log`.
+
+You can do the same from the terminal with an exact-amounts file:
+
+```yaml
+# my-order.yaml
+amounts:
+  BTC-USD: 25
+  ETH-USD: 10
+```
+
+```bash
+.venv/bin/python main.py --portfolio my-order.yaml --dry-run   # or --live
+```
+
+---
+
 ## ⚙️ Configuration
 
 ### Portfolio Configuration
@@ -291,6 +326,8 @@ coinbase-buys/
 │   ├── products.py             # Live product specs (typed, Decimal)
 │   ├── market_data.py          # WebSocket order books, order updates, watchdog
 │   └── order_manager.py        # BuyJob (per-product buy loop), order client, engine
+│
+├── app/                         # Mac app: buy_app.py (Tk UI), build_mac_app.sh, icon
 │
 ├── strategies/                  # Pricing strategies
 │   └── limit_price.py          # Limit price calculation

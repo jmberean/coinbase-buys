@@ -49,3 +49,5 @@ Thumbs.db
 *.bak
 
 .claude
+# Mac app state
+.last_order.json

@@ -8,6 +8,7 @@ Coinbase Advanced post-only portfolio buyer.
 - Cancels every open order from this run on exit (including Ctrl+C)
 """
 
+import argparse
 import logging
 import signal
 import sys
@@ -72,8 +73,9 @@ def perform_health_checks(exchange: Exchange, portfolio: PortfolioConfig, catalo
 def print_portfolio_summary(portfolio: PortfolioConfig) -> None:
     logger.info("=" * 60)
     logger.info("PORTFOLIO ALLOCATION")
-    for product_id, pct in portfolio.allocation.items():
-        logger.info(f"  {product_id}: ${portfolio.total_investment * pct:.2f} ({pct * 100:.1f}%)")
+    for product_id, amount in portfolio.amounts.items():
+        pct = portfolio.allocation[product_id]
+        logger.info(f"  {product_id}: ${amount:.2f} ({pct * 100:.1f}%)")
     logger.info(f"TOTAL INVESTMENT: ${portfolio.total_investment:.2f}")
     logger.info("=" * 60)
 
@@ -95,13 +97,26 @@ def print_execution_summary(summary: TradingSummary) -> None:
     logger.info("=" * 60)
 
 
-def main() -> int:
+def parse_args(argv=None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Post-only Coinbase portfolio buyer")
+    parser.add_argument("--portfolio", type=Path, default=Path("config/portfolio.yaml"),
+                        help="portfolio YAML (fractions or exact 'amounts')")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", dest="dry_run", action="store_true", default=None,
+                      help="simulate orders (overrides config.yaml)")
+    mode.add_argument("--live", dest="dry_run", action="store_false",
+                      help="place real orders (overrides config.yaml)")
+    return parser.parse_args(argv)
+
+
+def main(argv=None) -> int:
+    args = parse_args(argv)
     signal.signal(signal.SIGINT, _handle_signal)
     signal.signal(signal.SIGTERM, _handle_signal)
 
     try:
         print("📋 Loading configuration...")
-        config = load_all_config()
+        config = load_all_config(portfolio_path=args.portfolio, dry_run=args.dry_run)
     except ConfigurationError as e:
         print(f"❌ Configuration error:\n{sanitize_error_message(e, 2000)}")
         return 1
@@ -172,7 +187,7 @@ def main() -> int:
                 if not spec:
                     logger.error(f"❌ No product spec for {product_id}, skipping")
                     continue
-                amount = portfolio.total_investment * portfolio.allocation[product_id]
+                amount = portfolio.amounts[product_id]
                 futures[product_id] = pool.submit(engine.execute_trade, product_id, amount, spec)
 
             # Poll so the main thread stays responsive to Ctrl+C

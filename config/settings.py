@@ -9,6 +9,7 @@ import os
 import stat
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from typing import Optional
 
 import yaml
 from dotenv import dotenv_values
@@ -58,10 +59,22 @@ def load_portfolio_config(
     portfolio_path: Path = Path("config/portfolio.yaml"),
     tolerance: float = 0.01,
 ) -> PortfolioConfig:
-    """Load and validate portfolio allocation."""
+    """
+    Load and validate the portfolio. Two formats are accepted:
+
+      amounts:              # exact USD per product (used by the Mac app)
+        BTC-USD: 25
+        ETH-USD: 10
+
+      portfolio:            # fractions of total_investment
+        BTC-USD: 0.5
+      total_investment: 50
+    """
     data = _load_yaml(portfolio_path)
+    if isinstance(data.get('amounts'), dict):
+        return _load_amounts(data['amounts'])
     if 'portfolio' not in data or not isinstance(data['portfolio'], dict):
-        raise ConfigurationError("Portfolio config missing 'portfolio' section")
+        raise ConfigurationError("Portfolio config needs an 'amounts' or 'portfolio' section")
 
     allocation = {
         str(pid): _to_decimal(pct, f"allocation for {pid}")
@@ -82,6 +95,24 @@ def load_portfolio_config(
         )
 
     return PortfolioConfig(allocation=allocation, total_investment=total_investment)
+
+
+def _load_amounts(raw: dict) -> PortfolioConfig:
+    amounts = {str(pid): _to_decimal(v, f"amount for {pid}") for pid, v in raw.items()}
+    if not amounts:
+        raise ConfigurationError("No products to buy")
+    total = sum(amounts.values(), Decimal('0'))
+    if total <= 0:
+        raise ConfigurationError("Total amount must be positive")
+    allocation = {pid: amt / total for pid, amt in amounts.items()}
+
+    issues = validate_portfolio_allocation(allocation)[1]
+    for pid, amt in amounts.items():
+        if amt < Decimal('1'):
+            issues.append(f"{pid} amount ${amt} is below the $1.00 minimum")
+    if issues:
+        raise ConfigurationError("Order validation failed:\n" + "\n".join(f"  - {i}" for i in issues))
+    return PortfolioConfig(allocation=allocation, total_investment=total, amounts=amounts)
 
 
 def load_trading_config(config_path: Path = Path("config/config.yaml")) -> dict:
@@ -180,14 +211,20 @@ def load_api_config(env_path: Path = Path(".env")) -> APIConfig:
     return APIConfig(api_key=(api_key or "").strip(), api_secret=secret)
 
 
-def load_all_config(env_path: Path = Path(".env")) -> dict:
+def load_all_config(
+    env_path: Path = Path(".env"),
+    portfolio_path: Path = Path("config/portfolio.yaml"),
+    dry_run: Optional[bool] = None,
+) -> dict:
     """Load all configuration. Raises ConfigurationError on any problem."""
     try:
         trading = load_trading_config()
+        if dry_run is not None:
+            trading['safety'].dry_run = dry_run
         config = {
             'api': load_api_config(env_path),
             'portfolio': load_portfolio_config(
-                tolerance=trading['safety'].allocation_tolerance
+                portfolio_path, tolerance=trading['safety'].allocation_tolerance
             ),
             'env_warnings': check_env_file_permissions(env_path),
         }

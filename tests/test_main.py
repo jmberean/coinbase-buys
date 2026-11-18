@@ -51,7 +51,7 @@ class MainEndToEndTests(unittest.TestCase):
              mock.patch.object(main, 'setup_logger'), \
              mock.patch.object(MarketDataProvider, 'start', fake_start), \
              mock.patch.object(MarketDataProvider, 'stop', lambda self: None):
-            return main.main()
+            return main.main([])
 
     def test_buys_all_products_post_only(self):
         rest = FakeRestClient(auto_fill=True)
@@ -79,6 +79,27 @@ class MainEndToEndTests(unittest.TestCase):
         rest = FakeRestClient(auto_fill=True)
         self.assertEqual(self.run_main(make_config(dry_run=True), rest), 0)
         self.assertEqual(rest.placed, [])
+
+
+class CliTests(unittest.TestCase):
+
+    def test_mode_flags(self):
+        self.assertIsNone(main.parse_args([]).dry_run)
+        self.assertTrue(main.parse_args(['--dry-run']).dry_run)
+        self.assertFalse(main.parse_args(['--live']).dry_run)
+        with self.assertRaises(SystemExit):
+            main.parse_args(['--live', '--dry-run'])
+
+    def test_exact_amounts_are_bought(self):
+        rest = FakeRestClient(auto_fill=True)
+        cfg = make_config()
+        cfg['portfolio'] = PortfolioConfig(
+            allocation={'ETH-USD': D('0.75'), 'SOL-USD': D('0.25')},
+            total_investment=D('20'), amounts={'ETH-USD': D('15'), 'SOL-USD': D('5')})
+        self.assertEqual(MainEndToEndTests.run_main(self, cfg, rest), 0)
+        bought = {o['product_id']: o['filled_value'] for o in rest.orders.values()}
+        self.assertGreaterEqual(bought['ETH-USD'], D('14.90'))
+        self.assertLessEqual(bought['SOL-USD'], D('5'))
 
 
 if __name__ == '__main__':
