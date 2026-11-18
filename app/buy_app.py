@@ -30,7 +30,7 @@ from order_math import (  # noqa: E402
 ROOT = Path(__file__).resolve().parent.parent
 STATE_FILE = ROOT / ".last_order.json"
 ICON_PNG = ROOT / "app" / "assets" / "icon.png"
-COMMON_COINS = ["BTC", "ETH", "SOL", "XRP", "ADA", "DOGE", "AVAX", "LINK", "DOT", "LTC", "UNI", "SUI"]
+COMMON_COINS = ["BTC", "ETH", "SOL"]  # your holdings; the box also accepts any other symbol
 LOG_LINE = re.compile(r"^\d{4}-\d\d-\d\d (\d\d:\d\d:\d\d) \| (\w+) \| [^|]+ \| (.*)$")
 USD, PCT = "usd", "pct"
 PERCENT_TOLERANCE = Decimal("0.1")  # 33.33 x 3 = 99.99 is accepted
@@ -62,7 +62,7 @@ def load_initial_state() -> dict:
         rows = [[pid.removesuffix("-USD"), f"{amt:.2f}"] for pid, amt in portfolio.amounts.items()]
         dry_run = load_trading_config()['safety'].dry_run
     except Exception:
-        rows = [["BTC", "10.00"]]
+        rows = [["BTC", "10.00"], ["ETH", "10.00"], ["SOL", "10.00"]]
     return {"rows": rows, "test_mode": dry_run, "mode": USD, "total": ""}
 
 

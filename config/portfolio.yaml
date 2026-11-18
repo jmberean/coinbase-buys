@@ -1,16 +1,17 @@
-# Portfolio Allocation Configuration
+# Portfolio used by `python main.py` when no --portfolio is given.
+# (The Mac app keeps its own last order in .last_order.json.)
 #
-# Specify the percentage allocation for each cryptocurrency
-# Total should sum to 1.0 (100%)
-#
-# Example allocations provided below - adjust to your investment strategy
-
+# Either fractions of total_investment (must sum to 1.0):
 portfolio:
-  # Core Foundation (20%)
-  # BTC-USD: 0.10   # 10% - Store of value anchor
-  ETH-USD: 0.33   # 10% - Smart contract foundation
-  SOL-USD: 0.33   # 100% - Consumer blockchain leader (adjust as needed)
-  XRP-USD: 0.33   # 15% - Enterprise payments with regulatory clarity
+  BTC-USD: 0.34
+  ETH-USD: 0.33
+  SOL-USD: 0.33
 
 # Total investment amount in USD
-total_investment: 4.00
+total_investment: 10.00
+
+# ...or exact dollar amounts instead of the two sections above:
+# amounts:
+#   BTC-USD: 5
+#   ETH-USD: 3
+#   SOL-USD: 2
