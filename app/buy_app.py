@@ -105,7 +105,18 @@ class OrderRow:
         for w in (self.coin, self.amount):
             w.bind("<KeyRelease>", lambda e: app.refresh())
         self.coin.bind("<<ComboboxSelected>>", lambda e: app.refresh())
+        self.amount.bind("<FocusOut>", lambda e: self.tidy_amount())
+        self.coin.bind("<FocusOut>", lambda e: self.coin.set(self.coin.get().strip().upper()))
         self.frame.pack(fill="x", pady=4)
+
+    def tidy_amount(self):
+        try:
+            value = Decimal(self.values()[1])
+        except InvalidOperation:
+            return
+        if value == value.quantize(Decimal("0.01")):
+            self.amount.delete(0, "end")
+            self.amount.insert(0, f"{value:.2f}")
 
     def values(self):
         return self.coin.get().strip().upper(), self.amount.get().strip().replace("$", "").replace(",", "")
@@ -128,6 +139,11 @@ class BuyApp:
         self.first_error = None
 
         root.title("Crypto Buys")
+        try:
+            # Native widgets follow the system's dark mode; this window is designed light
+            root.tk.call("::tk::unsupported::MacWindowStyle", "appearance", root, "aqua")
+        except tk.TclError:
+            pass
         root.configure(bg=COLORS["bg"])
         root.minsize(520, 620)
         if ICON_PNG.exists():
@@ -185,6 +201,11 @@ class BuyApp:
         self.log.pack(side="left", fill="both", expand=True)
         for tag in ("err", "warn", "ok"):
             self.log.tag_configure(tag, foreground=COLORS[f"log_{tag}"])
+        self.log.tag_configure("hint", foreground="#64748b")
+        self.log.config(state="normal")
+        self.log.insert("end", "Progress appears here when you click Buy.\n"
+                               "Tip: keep \"Test run\" ticked to rehearse with live prices.", "hint")
+        self.log.config(state="disabled")
 
         for coin, amount in state["rows"]:
             self.add_row(coin, amount)
@@ -196,7 +217,9 @@ class BuyApp:
     # ------------------------------------------------------------ rows
 
     def add_row(self, coin="", amount=""):
-        self.rows.append(OrderRow(self, coin, amount))
+        row = OrderRow(self, coin, amount)
+        row.tidy_amount()
+        self.rows.append(row)
         self.refresh()
 
     def remove_row(self, row):
