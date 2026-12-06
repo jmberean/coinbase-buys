@@ -1,633 +1,443 @@
 """
-Order management and execution for cryptocurrency trading.
+Order placement, tracking and execution. Every order is post-only (maker).
 
-Handles order placement, tracking, and fill detection with retry logic.
+Key invariants:
+- Fill accounting is per order and cumulative (OrderStore). The total for a
+  product is the sum of each of its orders' latest cumulative fill, so a fill
+  can never be counted twice.
+- After cancelling an order, its final fill is confirmed via REST before the
+  remaining budget is computed, so fills racing the cancel are never lost.
+- Every order carries a client_order_id prefixed with this run's ID. If a
+  placement request gets no answer, the orders are searched for that
+  client_order_id. If it isn't listed (the list can lag), the identical request
+  is sent again: Coinbase never creates a second order for a client_order_id it
+  already has, it returns the existing order. A job only moves on to a new
+  client_order_id after a clear answer; without one it stops. Shutdown cancels
+  every open order carrying the run prefix.
+- Every order is good-til-date: Coinbase cancels it ORDER_EXPIRY_MARGIN after its
+  product's time limit, so an order left open by a crash, a force-quit or a lost
+  network can't fill hours later.
+- A resting order is only cancelled/repriced when someone outbids it.
 """
 
 import logging
+import threading
 import time
 import uuid
-from decimal import Decimal
-from typing import Optional, Tuple
+from datetime import datetime, timezone
+from decimal import ROUND_DOWN, Decimal
+from typing import Optional
 
-from coinbase.rest import RESTClient
-
+from core.exchange import Exchange, ExchangeError, OrderSnapshot, PlaceResult
 from core.market_data import MarketDataProvider
-from core.precision import PrecisionDetector
+from core.products import ProductCatalog
 from models.types import (
+    TERMINAL_STATUSES,
     CircuitBreakerConfig,
-    OrderResult,
-    OrderStatus,
-    PrecisionData,
+    OrderFill,
     ProductSpec,
     TradeResult,
     TradingConfig,
 )
-from strategies.limit_price import PricingStrategy, DEFAULT_STRATEGY
-from utils.validators import validate_order_size, sanitize_error_message
+from strategies.limit_price import DEFAULT_STRATEGY, PricingStrategy
+from utils.validators import validate_order_size
 
 logger = logging.getLogger(__name__)
 
+HUNDRED = Decimal('100')
 
-class OrderPlacer:
-    """Handles order placement with precision formatting."""
-
-    def __init__(self, rest_client: RESTClient, min_api_interval: float):
-        """
-        Initialize order placer.
-
-        Args:
-            rest_client: Coinbase REST client
-            min_api_interval: Minimum time between API calls
-        """
-        self.rest_client = rest_client
-        self.min_api_interval = min_api_interval
-        self.last_api_call = 0.0
-
-    def _rate_limit(self) -> None:
-        """Enforce rate limiting between API calls."""
-        time_since_last = time.time() - self.last_api_call
-        if time_since_last < self.min_api_interval:
-            time.sleep(self.min_api_interval - time_since_last)
-
-    def place_limit_order(
-        self,
-        product_id: str,
-        quote_amount: float,
-        limit_price: Decimal,
-        precision_data: PrecisionData,
-        dry_run: bool = False
-    ) -> OrderResult:
-        """
-        Place a post-only limit buy order.
-
-        Args:
-            product_id: Trading pair identifier
-            quote_amount: Amount in USD to spend
-            limit_price: Limit price for the order
-            precision_data: Precision information for the product
-            dry_run: If True, simulate order without placing
-
-        Returns:
-            OrderResult with success status and order ID or error
-        """
-        try:
-            # Calculate base size
-            base_size = Decimal(str(quote_amount)) / limit_price
-            base_size = (
-                base_size / precision_data['size_increment']
-            ).quantize(Decimal('1')) * precision_data['size_increment']
-
-            if base_size <= 0:
-                return {
-                    'success': False,
-                    'order_id': None,
-                    'error_message': 'Calculated size is zero or negative'
-                }
-
-            # Format limit price with correct precision
-            formatted_limit_price = limit_price.quantize(precision_data['price_increment'])
-
-            # Dry run mode
-            if dry_run:
-                logger.info(
-                    f"    🧪 DRY RUN: Would place order - "
-                    f"size: {base_size}, price: ${formatted_limit_price}"
-                )
-                return {
-                    'success': True,
-                    'order_id': f"dry-run-{uuid.uuid4()}",
-                    'error_message': None
-                }
-
-            # Rate limiting
-            self._rate_limit()
-
-            # Place actual order
-            response = self.rest_client.limit_order_gtc_buy(
-                client_order_id=str(uuid.uuid4()),
-                product_id=product_id,
-                base_size=str(base_size),
-                limit_price=str(formatted_limit_price),
-                post_only=True
-            )
-
-            self.last_api_call = time.time()
-
-            # Check response
-            if hasattr(response, 'success') and response.success:
-                order_id = response.success_response.get('order_id')
-                return {
-                    'success': True,
-                    'order_id': order_id,
-                    'error_message': None
-                }
-            else:
-                error_msg = str(getattr(response, 'error_response', 'Unknown error'))
-                return {
-                    'success': False,
-                    'order_id': None,
-                    'error_message': error_msg
-                }
-
-        except Exception as e:
-            error_msg = sanitize_error_message(str(e))
-            return {
-                'success': False,
-                'order_id': None,
-                'error_message': error_msg
-            }
-
-    def cancel_order(self, order_id: str) -> bool:
-        """
-        Cancel an order.
-
-        Args:
-            order_id: Order ID to cancel
-
-        Returns:
-            True if successful, False otherwise
-        """
-        try:
-            self._rate_limit()
-            self.rest_client.cancel_orders([order_id])
-            self.last_api_call = time.time()
-            return True
-        except Exception as e:
-            logger.warning(f"⚠️ Cancel failed: {sanitize_error_message(str(e))}")
-            return False
+# Seconds after a product's time limit at which Coinbase cancels its orders by itself
+ORDER_EXPIRY_MARGIN = 60.0
+# Sends of one order (same client_order_id) while Coinbase gives no clear answer
+PLACE_ATTEMPTS = 3
+RESEND_DELAY = 0.5
 
 
-class OrderTracker:
-    """Tracks order status and fill detection."""
-
-    def __init__(self, rest_client: RESTClient, min_api_interval: float):
-        """
-        Initialize order tracker.
-
-        Args:
-            rest_client: Coinbase REST client
-            min_api_interval: Minimum time between API calls
-        """
-        self.rest_client = rest_client
-        self.min_api_interval = min_api_interval
-        self.last_api_call = 0.0
-
-    def _rate_limit(self) -> None:
-        """Enforce rate limiting between API calls."""
-        time_since_last = time.time() - self.last_api_call
-        if time_since_last < self.min_api_interval:
-            time.sleep(self.min_api_interval - time_since_last)
-
-    def check_order_status(
-        self,
-        order_id: str,
-        dry_run: bool = False
-    ) -> Tuple[OrderStatus, Optional[Decimal], Optional[Decimal], bool]:
-        """
-        Check order status with retry logic.
-
-        FIXED: Added retry logic for better reliability (BUG FIX #4)
-        UPDATED: Now returns filled_value for partial fill tracking
-
-        Args:
-            order_id: Order ID to check
-            dry_run: If True, simulate status check
-
-        Returns:
-            Tuple of (status, filled_size, filled_value, success)
-        """
-        if dry_run:
-            # Simulate filled order in dry run
-            return 'FILLED', Decimal('0.1'), Decimal('10.0'), True
-
-        # Try twice for better reliability
-        for attempt in range(2):
-            try:
-                self._rate_limit()
-                response = self.rest_client.get_order(order_id)
-                self.last_api_call = time.time()
-
-                if hasattr(response, 'order') and response.order:
-                    status = response.order.status
-                    filled_size = Decimal(str(response.order.filled_size or '0'))
-                    filled_value = Decimal(str(response.order.filled_value or '0'))
-                    return status, filled_size, filled_value, True
-
-            except Exception as e:
-                logger.warning(
-                    f"⚠️ Order check attempt {attempt + 1} failed: "
-                    f"{sanitize_error_message(str(e))}"
-                )
-                if attempt == 0:
-                    time.sleep(0.5)  # Brief pause before retry
-
-        return 'UNKNOWN', None, None, False
+def _says_duplicate(error: Optional[str]) -> bool:
+    """Coinbase reports a reused client_order_id as DUPLICATE_CLIENT_ORDER_ID."""
+    return 'DUPLICATE' in (error or '').upper()
 
 
-class TradingEngine:
-    """
-    Core trading engine with improved order management.
+def size_for_quote(quote: Decimal, price: Decimal, size_increment: Decimal) -> Decimal:
+    """Largest base size (multiple of size_increment) whose cost does not exceed quote."""
+    return (quote / price / size_increment).to_integral_value(rounding=ROUND_DOWN) * size_increment
 
-    Handles trade execution with:
-    - Intelligent price chasing
-    - Circuit breakers
-    - Fill detection
-    - Error recovery
-    """
+
+class OrderClient:
+    """Order operations on top of an Exchange, with ambiguity handling and fill tracking."""
 
     def __init__(
         self,
-        rest_client: RESTClient,
+        exchange: Exchange,
         market_data: MarketDataProvider,
-        precision_detector: PrecisionDetector,
-        config: TradingConfig,
-        circuit_breaker_config: CircuitBreakerConfig,
-        pricing_strategy: PricingStrategy = DEFAULT_STRATEGY,
-        dry_run: bool = False
+        run_prefix: str,
     ):
-        """
-        Initialize trading engine.
-
-        Args:
-            rest_client: Coinbase REST client
-            market_data: Market data provider
-            precision_detector: Precision detector
-            config: Trading configuration
-            circuit_breaker_config: Circuit breaker configuration
-            pricing_strategy: Pricing strategy to use
-            dry_run: If True, simulate trades without placing real orders
-        """
-        self.rest_client = rest_client
+        self.exchange = exchange
         self.market_data = market_data
-        self.precision_detector = precision_detector
-        self.config = config
-        self.circuit_breaker_config = circuit_breaker_config
-        self.pricing_strategy = pricing_strategy
-        self.dry_run = dry_run
+        self.run_prefix = run_prefix
 
-        # Create order placer and tracker
-        self.order_placer = OrderPlacer(rest_client, config.min_api_interval)
-        self.order_tracker = OrderTracker(rest_client, config.min_api_interval)
+    def new_client_order_id(self) -> str:
+        return f"{self.run_prefix}-{uuid.uuid4().hex[:20]}"
 
-        # Track pending orders for cleanup
-        self.pending_orders: list[str] = []
-
-    def execute_trade(
+    def place_post_only_buy(
         self,
         product_id: str,
-        quote_amount: float,
-        product_spec: ProductSpec
-    ) -> TradeResult:
+        base_size: Decimal,
+        limit_price: Decimal,
+        client_order_id: str,
+        expires_at: datetime,
+    ) -> PlaceResult:
         """
-        Execute a single trade with partial fill tracking and cumulative fills.
-
-        FIXED: Multiple bug fixes applied (BUG FIX #3, #4, #7, #8)
-        UPDATED: Now handles partial fills with cumulative tracking
-
-        Args:
-            product_id: Trading pair identifier
-            quote_amount: Amount in USD to spend
-            product_spec: Product specification
-
-        Returns:
-            TradeResult with execution details
+        Place one order. A request that gets no answer (timeout, dropped connection) may still
+        have created it, so the client_order_id is looked up. If it isn't listed, the identical
+        request is sent again, which can't buy twice: Coinbase returns the existing order for a
+        client_order_id it already has. A rejection after a no-answer send is double-checked
+        the same way. With no clear answer after PLACE_ATTEMPTS sends, the outcome is unknown.
         """
-        logger.info(f"\n⚡ Trading {product_id} (${quote_amount})")
+        in_doubt: Optional[str] = None   # a send got no answer: an order with this id may exist
+        for attempt in range(PLACE_ATTEMPTS):
+            if attempt:
+                logger.info("    🔁 Re-sending the same order (its client_order_id can't create a second one)")
+                time.sleep(RESEND_DELAY * attempt)
+            result: Optional[PlaceResult] = None
+            try:
+                result = self.exchange.place_post_only_buy(
+                    client_order_id, product_id, base_size, limit_price, expires_at)
+            except ExchangeError as e:
+                in_doubt = str(e)
+                logger.warning(f"    ⚠️ Placement request errored ({e}); checking whether it landed")
+            if result is not None:
+                if result.success:
+                    return result
+                if in_doubt is None and not _says_duplicate(result.error):
+                    return result   # a clear rejection: no order exists with this id
 
-        start_time = time.time()
-        attempts = 0
-
-        # Cumulative fill tracking
-        target_usd = Decimal(str(quote_amount))
-        total_filled_size = Decimal('0')
-        total_filled_value = Decimal('0')
-
-        # Current order state
-        current_order_id: Optional[str] = None
-        last_limit_price: Optional[Decimal] = None
-        precision_failures = 0
-        post_only_failures = 0
-        precision_data: Optional[PrecisionData] = None
-        order_place_time: Optional[float] = None
-
-        while (time.time() - start_time) < self.config.max_chase_time:
-
-            # FIXED: Check attempt limit properly (BUG FIX #3)
-            if attempts >= self.config.max_chase_attempts:
-                logger.warning(f"    ⏰ Max attempts ({attempts}) reached")
+            checked, found = self._find(product_id, client_order_id)
+            if found is not None:
+                logger.info(f"    ✅ Order did land on the exchange: {found.order_id} ({found.status})")
+                self.market_data.orders.update(found.order_id, found.status, found.filled_size, found.filled_value)
+                return PlaceResult(order_id=found.order_id)
+            if not checked:
                 break
+            if result is not None and not _says_duplicate(result.error):
+                return result       # rejected, and the lookup confirms nothing landed earlier
+            # No answer yet (or "duplicate" but not listed yet): send the identical request again
+        return PlaceResult(order_id=None, outcome_unknown=True,
+                           error=f"{in_doubt or 'duplicate client_order_id'}; "
+                                 "could not confirm whether the order exists")
 
-            # Circuit breakers
-            if precision_failures >= self.circuit_breaker_config.max_precision_failures:
-                logger.error(f"    🚨 Too many precision failures ({precision_failures})")
-                break
+    def _find(self, product_id: str, client_order_id: str) -> tuple[bool, Optional[OrderSnapshot]]:
+        """(checked, order) for a client_order_id; checked is False if Coinbase couldn't be asked."""
+        for attempt in range(3):
+            try:
+                return True, self.exchange.find_order_by_client_id(product_id, client_order_id)
+            except ExchangeError as e:
+                logger.warning(f"    ⚠️ Lookup attempt {attempt + 1} failed: {e}")
+                if attempt < 2:
+                    time.sleep(0.5 * (attempt + 1))
+        return False, None
 
-            if post_only_failures >= self.circuit_breaker_config.max_post_only_failures:
-                logger.error(f"    🚨 Too many post-only failures ({post_only_failures})")
-                break
+    def list_open_orders(self, product_ids: list[str]) -> Optional[list[OrderSnapshot]]:
+        """Open orders for these products, or None if Coinbase couldn't be asked."""
+        for attempt in range(3):
+            try:
+                return self.exchange.list_open_orders(product_ids)
+            except ExchangeError as e:
+                logger.warning(f"⚠️ Listing open orders failed (attempt {attempt + 1}): {e}")
+                if attempt < 2:
+                    time.sleep(0.5 * (attempt + 1))
+        return None
 
-            # Get market data
-            best_bid, best_ask, success = self.market_data.get_market_data(product_id)
-            if not success or not best_bid or not best_ask:
-                logger.warning(f"    ⚠️ Invalid market data, retrying...")
-                time.sleep(1)
-                continue
+    def cancel(self, order_ids: list[str]) -> bool:
+        order_ids = [o for o in order_ids if o]
+        if not order_ids:
+            return True
+        try:
+            self.exchange.cancel_orders(order_ids)
+            return True
+        except ExchangeError as e:
+            logger.warning(f"⚠️ Cancel failed for {order_ids}: {e}")
+            return False
 
-            # Detect precision once
-            if precision_data is None:
-                precision_data = self.precision_detector.detect(product_id, best_bid, best_ask)
+    def cancel_and_settle(self, order_id: str, timeout: float = 5.0) -> bool:
+        """Cancel an order and wait until its final fill is known. False if that can't be confirmed."""
+        self.cancel([order_id])
+        deadline = time.time() + timeout
+        retried = False
+        while time.time() < deadline:
+            f = self.refresh_order(order_id)
+            if f and f.status in TERMINAL_STATUSES:
+                return True
+            if not retried and time.time() > deadline - timeout / 2:
+                self.cancel([order_id])  # the first cancel request may have been lost
+                retried = True
+            time.sleep(0.25)
+        logger.warning(f"    ⚠️ Order {order_id} not confirmed closed after cancel")
+        return False
 
-            # Calculate limit price
-            limit_price, strategy = self.pricing_strategy.calculate(
-                best_bid, best_ask, precision_data['price_increment']
-            )
+    def refresh_order(self, order_id: str) -> Optional[OrderFill]:
+        """Fetch an order via REST and merge it into the order store."""
+        try:
+            snap = self.exchange.get_order(order_id)
+        except ExchangeError as e:
+            logger.warning(f"⚠️ Order status check failed: {e}")
+            snap = None
+        if snap is None:
+            return self.market_data.orders.get(order_id)
+        return self.market_data.orders.update(order_id, snap.status, snap.filled_size, snap.filled_value)
 
-            # Determine if we should place an order
-            should_place_order = False
-            action = "UNKNOWN"
 
-            if current_order_id is None:
-                # No existing order - place initial order
-                should_place_order = True
-                action = "INITIAL"
+class StopBuying(Exception):
+    """Raised inside a BuyJob to end it; carries the human-readable reason."""
 
-            else:
-                # FIXED: Check order status after minimum wait time (BUG FIX #4)
-                if order_place_time and (time.time() - order_place_time) >= self.config.min_order_wait_time:
-                    status, filled_size, filled_value, status_ok = self.order_tracker.check_order_status(
-                        current_order_id, self.dry_run
-                    )
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
 
-                    # Handle any fills (partial or full)
-                    if status_ok and filled_size and filled_size > 0:
-                        # Accumulate this fill
-                        total_filled_size += filled_size
-                        total_filled_value += filled_value
 
-                        completion = (total_filled_value / target_usd) * 100
+class BuyJob:
+    """
+    Buys one product with post-only orders until the target is reached or a
+    limit is hit. At most one order rests at a time.
+    """
 
-                        logger.info(
-                            f"    ✅ Filled {filled_size} for ${filled_value:.2f} "
-                            f"(Progress: ${total_filled_value:.2f}/${target_usd:.2f} = {completion:.1f}%)"
-                        )
+    def __init__(self, engine: "TradingEngine", product_id: str, target: Decimal, spec: ProductSpec):
+        self.product_id = product_id
+        self.target = target
+        self.spec = spec
+        self.config = engine.config
+        self.breakers = engine.breakers
+        self.stop_event = engine.stop_event
+        self.pricing_strategy = engine.pricing_strategy
+        self.market_data = engine.market_data
+        self.orders = engine.orders
 
-                        # Check if we've reached target
-                        if completion >= self.config.completion_threshold_percentage:
-                            execution_time = time.time() - start_time
-                            logger.info(f"    🎯 Target reached ({completion:.1f}%)!")
-                            return TradeResult(
-                                product_id=product_id,
-                                success=True,
-                                quote_amount=quote_amount,
-                                filled_size=total_filled_size,
-                                filled_value=total_filled_value,
-                                execution_time=execution_time,
-                                attempts=attempts,
-                                completion_percentage=float(completion)
-                            )
+        self.start = 0.0
+        self.expires_at: Optional[datetime] = None
+        self.order_ids: list[str] = []
+        self.current: Optional[str] = None
+        self.current_price: Optional[Decimal] = None
+        self.placed_at = 0.0
+        self.last_rest_poll = 0.0
+        self.attempts = 0
+        self.reprices = 0
+        self.post_only_failures = 0
+        self.order_failures = 0
 
-                        # Partial fill - cancel remaining and place new order for remainder
-                        if status == 'OPEN':
-                            logger.info(f"    📊 Partial fill, continuing for remaining ${target_usd - total_filled_value:.2f}")
-                            self.order_placer.cancel_order(current_order_id)
-                            current_order_id = None
-                            should_place_order = True
-                            action = "PARTIAL"
-                            order_place_time = None
+    # ------------------------------------------------------------------ driver
 
-                    elif status_ok and status in ['CANCELLED', 'EXPIRED', 'FAILED']:
-                        logger.warning(f"    ⚠️ Order {status}, retrying...")
-                        current_order_id = None
-                        should_place_order = True
-                        action = "RETRY"
-                        order_place_time = None
-
-                # Consider price chasing
-                if (
-                    current_order_id is not None
-                    and order_place_time
-                    and (time.time() - order_place_time) >= self.config.min_chase_wait_time
-                ):
-                    # Calculate significant movement threshold
-                    threshold = (
-                        precision_data['market_increment'] *
-                        self.config.chase_threshold_multiplier
-                    )
-
-                    if last_limit_price and abs(limit_price - last_limit_price) >= threshold:
-                        move_amount = limit_price - last_limit_price
-                        logger.info(
-                            f"    🏃 Market move detected! "
-                            f"${last_limit_price:.{precision_data['price_precision']}f} → "
-                            f"${limit_price:.{precision_data['price_precision']}f} "
-                            f"({move_amount:+.{precision_data['market_precision']}f})"
-                        )
-
-                        # FIXED: Double-check order not filled before canceling (BUG FIX #4)
-                        status, filled_size, filled_value, status_ok = self.order_tracker.check_order_status(
-                            current_order_id, self.dry_run
-                        )
-
-                        # Check for any fills before chasing
-                        if status_ok and filled_size and filled_size > 0:
-                            # Accumulate fills
-                            total_filled_size += filled_size
-                            total_filled_value += filled_value
-                            completion = (total_filled_value / target_usd) * 100
-
-                            logger.info(f"    ✅ Filled {filled_size} for ${filled_value:.2f} during chase check!")
-                            logger.info(f"    📊 Progress: {completion:.1f}%")
-
-                            # Check if target reached
-                            if completion >= self.config.completion_threshold_percentage:
-                                execution_time = time.time() - start_time
-                                return TradeResult(
-                                    product_id=product_id,
-                                    success=True,
-                                    quote_amount=quote_amount,
-                                    filled_size=total_filled_size,
-                                    filled_value=total_filled_value,
-                                    execution_time=execution_time,
-                                    attempts=attempts,
-                                    completion_percentage=float(completion)
-                                )
-
-                        # Cancel and chase
-                        self.order_placer.cancel_order(current_order_id)
-                        logger.debug(f"    ✅ Cancelled order for price chasing")
-                        time.sleep(1)
-
-                        current_order_id = None
-                        should_place_order = True
-                        action = f"CHASE"
-                        order_place_time = None
-
-            # Place order if needed
-            if should_place_order:
-                attempts += 1  # FIXED: Increment after deciding to place (BUG FIX #3)
-
-                # Calculate remaining budget to spend
-                remaining_usd = float(target_usd - total_filled_value)
-
-                logger.info(
-                    f"    ⚡ {action} #{attempts}: "
-                    f"Remaining=${remaining_usd:.2f} | "
-                    f"Bid=${best_bid:.{precision_data['market_precision']}f} | "
-                    f"Ask=${best_ask:.{precision_data['market_precision']}f} | "
-                    f"Limit=${limit_price:.{precision_data['price_precision']}f} ({strategy})"
-                )
-
-                # FIXED: Validate order size before placing (BUG FIX #7)
-                # Use remaining budget, not original quote_amount
-                base_size = Decimal(str(remaining_usd)) / limit_price
-                base_size = (
-                    base_size / precision_data['size_increment']
-                ).quantize(Decimal('1')) * precision_data['size_increment']
-
-                valid, issues = validate_order_size(product_id, remaining_usd, base_size, product_spec)
-                if not valid:
-                    logger.error(f"    ❌ Order validation failed: {', '.join(issues)}")
-                    break
-
-                # Place order for remaining amount
-                result = self.order_placer.place_limit_order(
-                    product_id, remaining_usd, limit_price, precision_data, self.dry_run
-                )
-
-                if result['success']:
-                    current_order_id = result['order_id']
-                    last_limit_price = limit_price
-                    order_place_time = time.time()
-                    precision_failures = 0
-                    post_only_failures = 0
-
-                    # Track for cleanup
-                    if current_order_id and not self.dry_run:
-                        self.pending_orders.append(current_order_id)
-
-                    logger.info(f"    ✅ Order placed successfully")
-
+    def run(self) -> TradeResult:
+        self.start = time.time()
+        self.expires_at = datetime.fromtimestamp(
+            self.start + self.config.max_chase_time + ORDER_EXPIRY_MARGIN, tz=timezone.utc)
+        logger.info(f"⚡ {self.product_id}: buying ${self.target} (post-only; Coinbase cancels "
+                    f"any order still open at {self.expires_at.astimezone():%H:%M:%S})")
+        stop_reason: Optional[str] = None
+        try:
+            while not self._target_reached():
+                self._check_limits()
+                if self.current:
+                    self._manage_resting_order()
                 else:
-                    error_msg = result['error_message'] or 'Unknown error'
-                    logger.warning(f"    ❌ Order failed: {error_msg}")
+                    self._place_next_order()
+        except StopBuying as stop:
+            stop_reason = stop.reason
+        return self._finish(stop_reason)
 
-                    # Handle specific errors
-                    if 'INVALID_LIMIT_PRICE_POST_ONLY' in error_msg:
-                        post_only_failures += 1
-                        continue
+    # ------------------------------------------------------------------ steps
 
-                    elif 'INVALID_PRICE_PRECISION' in error_msg:
-                        adjusted = self.precision_detector.adjust_price_precision(product_id, error_msg)
-                        if adjusted:
-                            precision_data = adjusted
-                            logger.info(f"    🔄 Retrying with adjusted price precision")
-                            continue
-                        else:
-                            precision_failures += 1
-                            continue
+    def _check_limits(self) -> None:
+        if self.stop_event.is_set():
+            raise StopBuying("shutdown requested")
+        if time.time() - self.start >= self.config.max_chase_time:
+            raise StopBuying(f"time limit ({self.config.max_chase_time:g}s)")
 
-                    elif 'INVALID_SIZE_PRECISION' in error_msg:
-                        adjusted = self.precision_detector.adjust_size_precision(product_id, error_msg)
-                        if adjusted:
-                            precision_data = adjusted
-                            logger.info(f"    🔄 Retrying with adjusted size precision")
-                            continue
-                        else:
-                            precision_failures += 1
-                            continue
-
-                    elif 'INSUFFICIENT_FUND' in error_msg:
-                        logger.error(f"    💰 Insufficient funds - stopping trade")
-                        break
-
-                    else:
-                        time.sleep(1)
-                        continue
-
-            time.sleep(1)
-
-        # FIXED: Multiple final checks for fills (BUG FIX #8)
-        if current_order_id:
-            logger.info(f"    🔍 Final fill checks...")
-            for i in range(3):
-                status, filled_size, filled_value, status_ok = self.order_tracker.check_order_status(
-                    current_order_id, self.dry_run
-                )
-
-                # Check for any fills (partial or full)
-                if status_ok and filled_size and filled_size > 0:
-                    # Accumulate final fills
-                    total_filled_size += filled_size
-                    total_filled_value += filled_value
-                    completion = (total_filled_value / target_usd) * 100
-
-                    logger.info(f"    ✅ Final fill detected! {filled_size} for ${filled_value:.2f}")
-                    logger.info(f"    📊 Total filled: {completion:.1f}%")
-
-                    # Check if we reached target
-                    if completion >= self.config.completion_threshold_percentage:
-                        execution_time = time.time() - start_time
-                        return TradeResult(
-                            product_id=product_id,
-                            success=True,
-                            quote_amount=quote_amount,
-                            filled_size=total_filled_size,
-                            filled_value=total_filled_value,
-                            execution_time=execution_time,
-                            attempts=attempts,
-                            completion_percentage=float(completion)
-                        )
-                time.sleep(1)
-
-            # Cancel unfilled/partial order
-            if not self.dry_run:
-                self.order_placer.cancel_order(current_order_id)
-                logger.debug(f"    🧹 Cancelled remaining order")
-
-        # Trade completed or failed
-        execution_time = time.time() - start_time
-        completion = (total_filled_value / target_usd) * 100 if total_filled_value > 0 else 0
-
-        if completion > 0:
-            logger.warning(
-                f"    ⏰ Timeout after {attempts} attempts - "
-                f"Partially filled: {completion:.1f}%"
-            )
-        else:
-            logger.warning(f"    ⏰ Timeout after {attempts} attempts - No fills")
-
-        # Determine success based on completion percentage
-        success = completion >= self.config.completion_threshold_percentage
-
-        return TradeResult(
-            product_id=product_id,
-            success=success,
-            quote_amount=quote_amount,
-            filled_size=total_filled_size if total_filled_size > 0 else None,
-            filled_value=total_filled_value if total_filled_value > 0 else None,
-            execution_time=execution_time,
-            attempts=attempts,
-            completion_percentage=float(completion),
-            error_message=None if success else f"Only {completion:.1f}% filled (target: {self.config.completion_threshold_percentage}%)"
-        )
-
-    def cleanup_pending_orders(self) -> None:
-        """
-        Cancel all pending orders.
-
-        FIXED: Proper cleanup on shutdown (BUG FIX #24)
-        """
-        if not self.pending_orders:
+    def _manage_resting_order(self) -> None:
+        """Watch the resting order: clear it when done, reprice it when outbid."""
+        state = self._order_state(self.current)
+        if state and state.status in TERMINAL_STATUSES:
+            if state.status != 'FILLED':
+                logger.warning(f"    ⚠️ Order {state.status}; re-placing remainder")
+            self.current = None
             return
 
-        logger.info(f"🧹 Cleaning up {len(self.pending_orders)} pending orders...")
+        bid, _, ok = self.market_data.get_market_data(self.product_id)
+        outbid = ok and self.current_price is not None and bid > self.current_price
+        if outbid and time.time() - self.placed_at >= self.config.min_reprice_interval:
+            if self.reprices >= self.config.max_reprices:
+                raise StopBuying(f"max reprices ({self.config.max_reprices})")
+            logger.info(f"    🏃 Outbid ({self.current_price} < bid {bid}); repricing")
+            if not self.orders.cancel_and_settle(self.current):
+                # The old order might still be live; placing another could double-buy
+                raise StopBuying("could not confirm the outbid order was cancelled")
+            self.current = None
+            self.reprices += 1
+            return
 
-        for order_id in self.pending_orders:
-            try:
-                self.order_placer.cancel_order(order_id)
-            except Exception as e:
-                logger.debug(f"Failed to cancel {order_id}: {e}")
+        self.market_data.wait_for_update(self.product_id, self.config.loop_interval)
 
-        self.pending_orders.clear()
-        logger.info("✅ Cleanup complete")
+    def _place_next_order(self) -> None:
+        """Place one post-only order for the remaining budget."""
+        bid, ask, ok = self.market_data.get_market_data(self.product_id)
+        if not ok:
+            self.market_data.wait_for_update(self.product_id, 0.5)
+            return
+
+        priced = self.pricing_strategy.calculate(bid, ask, self.spec.price_increment)
+        if not priced:
+            raise StopBuying("no valid maker price")
+        limit_price, strategy = priced
+
+        remaining = self._remaining_quote()
+        base_size = size_for_quote(remaining, limit_price, self.spec.base_increment)
+        order_quote = base_size * limit_price
+        valid, issues = validate_order_size(self.product_id, order_quote, base_size, self.spec)
+        if not valid:
+            raise StopBuying("remaining amount below exchange minimum: " + "; ".join(issues))
+
+        self.attempts += 1
+        logger.info(
+            f"    ⚡ #{self.attempts} {self.product_id}: {base_size} @ {limit_price} "
+            f"(${order_quote:.2f} of ${remaining:.2f} left) bid={bid} ask={ask} [{strategy}]"
+        )
+        result = self.orders.place_post_only_buy(
+            self.product_id, base_size, limit_price, self.orders.new_client_order_id(), self.expires_at
+        )
+        if result.success:
+            self._on_placed(result.order_id, limit_price)
+        elif result.outcome_unknown:
+            # Never risk a duplicate; exit cleanup cancels any run-tagged order still open
+            raise StopBuying(f"placement outcome unknown ({result.error})")
+        else:
+            self._on_rejected(result.error or 'Unknown error')
+
+    def _on_placed(self, order_id: str, limit_price: Decimal) -> None:
+        self.current = order_id
+        self.current_price = limit_price
+        self.placed_at = time.time()
+        self.order_ids.append(order_id)
+        self.market_data.orders.update(order_id, None, None, None)
+        self.post_only_failures = self.order_failures = 0
+
+    def _on_rejected(self, err: str) -> None:
+        if 'POST_ONLY' in err or 'post only' in err.lower():
+            # Book moved between read and placement; retry with fresh data
+            self.post_only_failures += 1
+            if self.post_only_failures >= self.breakers.max_post_only_failures:
+                raise StopBuying(f"{self.post_only_failures} consecutive post-only rejections")
+            self.market_data.wait_for_update(self.product_id, 0.2)
+            return
+
+        logger.warning(f"    ❌ Order rejected: {err}")
+        if 'INSUFFICIENT_FUND' in err:
+            raise StopBuying("insufficient funds")
+        self.order_failures += 1
+        if self.order_failures >= self.breakers.max_order_failures:
+            raise StopBuying(f"{self.order_failures} consecutive order failures")
+        self.stop_event.wait(min(2 ** self.order_failures * 0.25, 5))
+
+    def _finish(self, stop_reason: Optional[str]) -> TradeResult:
+        """Cancel anything still resting, settle final fills, and report."""
+        if self.current and not self.orders.cancel_and_settle(self.current):
+            note = f"order {self.current} may still be open — check Coinbase"
+            stop_reason = f"{stop_reason}; {note}" if stop_reason else note
+
+        filled_size, filled_value = self._filled()
+        completion = self._completion()
+        success = completion >= self.config.completion_threshold_percentage
+        elapsed = time.time() - self.start
+
+        if success:
+            logger.info(f"    🎯 {self.product_id} done: ${filled_value:.2f} ({completion:.1f}%) in {elapsed:.1f}s")
+        else:
+            logger.warning(
+                f"    ⏰ {self.product_id} stopped ({stop_reason}): ${filled_value:.2f} ({completion:.1f}%)"
+            )
+
+        return TradeResult(
+            product_id=self.product_id,
+            success=success,
+            quote_amount=self.target,
+            filled_size=filled_size,
+            filled_value=filled_value,
+            execution_time=elapsed,
+            attempts=self.attempts,
+            completion_percentage=completion,
+            error_message=None if success else f"{stop_reason}; {completion:.1f}% filled",
+        )
+
+    # ------------------------------------------------------------------ helpers
+
+    def _order_state(self, order_id: str) -> Optional[OrderFill]:
+        """Latest order state; polls REST if the WebSocket has been quiet on it."""
+        state = self.market_data.orders.get(order_id)
+        now = time.time()
+        poll = self.config.order_poll_interval
+        ws_quiet = state is None or now - state.updated_at > poll
+        if ws_quiet and now - self.last_rest_poll > poll:
+            self.last_rest_poll = now
+            state = self.orders.refresh_order(order_id)
+        return state
+
+    def _filled(self) -> tuple[Decimal, Decimal]:
+        size = value = Decimal('0')
+        for oid in self.order_ids:
+            f = self.market_data.orders.get(oid)
+            if f:
+                size += f.filled_size
+                value += f.filled_value
+        return size, value
+
+    def _completion(self) -> Decimal:
+        return self._filled()[1] / self.target * HUNDRED if self.target else Decimal('0')
+
+    def _target_reached(self) -> bool:
+        return self._completion() >= self.config.completion_threshold_percentage
+
+    def _remaining_quote(self) -> Decimal:
+        inc = self.spec.quote_increment
+        return ((self.target - self._filled()[1]) / inc).to_integral_value(ROUND_DOWN) * inc
+
+
+class TradingEngine:
+    """Shared state for a run; creates one BuyJob per product."""
+
+    def __init__(
+        self,
+        exchange: Exchange,
+        market_data: MarketDataProvider,
+        catalog: ProductCatalog,
+        config: TradingConfig,
+        circuit_breaker_config: CircuitBreakerConfig,
+        stop_event: threading.Event,
+        pricing_strategy: PricingStrategy = DEFAULT_STRATEGY,
+    ):
+        self.market_data = market_data
+        self.catalog = catalog
+        self.config = config
+        self.breakers = circuit_breaker_config
+        self.stop_event = stop_event
+        self.pricing_strategy = pricing_strategy
+
+        self.run_prefix = f"cbb-{uuid.uuid4().hex[:8]}"
+        self.orders = OrderClient(exchange, market_data, self.run_prefix)
+
+    def execute_trade(self, product_id: str, quote_amount: Decimal, spec: ProductSpec) -> TradeResult:
+        return BuyJob(self, product_id, Decimal(quote_amount), spec).run()
+
+    # ------------------------------------------------------------------ cleanup
+
+    def cleanup_open_orders(self, product_ids: list[str]) -> None:
+        """Cancel every open order this run created (identified by client_order_id prefix)."""
+        open_orders = self.orders.list_open_orders(product_ids)
+        if open_orders is None:
+            logger.error(f"❌ Could not check Coinbase for open orders from this run. Any still open is "
+                         f"cancelled by Coinbase {ORDER_EXPIRY_MARGIN:.0f}s after its coin's time limit")
+            return
+        mine = [o.order_id for o in open_orders
+                if (o.client_order_id or '').startswith(self.run_prefix)]
+        if not mine:
+            return
+        logger.info(f"🧹 Cancelling {len(mine)} open order(s) from this run...")
+        for i in range(0, len(mine), 100):
+            self.orders.cancel(mine[i:i + 100])

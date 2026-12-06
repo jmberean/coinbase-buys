@@ -1,394 +1,294 @@
 #!/usr/bin/env python3
 """
-Coinbase WebSocket Trading Bot - Refactored Version
+Coinbase Advanced post-only portfolio buyer.
 
-A sophisticated cryptocurrency trading bot for Coinbase Advanced that combines
-WebSocket market data with intelligent order placement strategies.
-
-Features:
-- Real-time WebSocket data with automatic reconnection
-- Post-only orders for maker fees
-- Intelligent price chasing
-- Comprehensive error handling and recovery
-- Graceful shutdown with order cleanup
+- Buys every product in config/portfolio.yaml concurrently
+- Every order is post-only (maker fees only)
+- Live level2 order books + user-channel fill detection over WebSocket
+- Cancels every open order from this run on exit (including Ctrl+C)
 """
 
+import argparse
+import fcntl
+import json
 import logging
 import signal
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
 from pathlib import Path
 
 from coinbase.rest import RESTClient
 
-from config.settings import ConfigurationError, load_all_config
+from config.settings import ConfigurationError, load_all_config, move_secret_to_keychain
+from core.exchange import CoinbaseExchange, Exchange, SimulatedExchange
 from core.market_data import MarketDataProvider
 from core.order_manager import TradingEngine
-from core.precision import PrecisionDetector
-from models.types import TradingSummary, TradeResult
-from utils.logging import setup_logger
+from core.products import ProductCatalog
+from models.types import PortfolioConfig, TradeResult, TradingSummary
+from utils.logging import setup_logger, setup_stderr_logging
+from utils.network import force_ipv4
+from utils.validators import register_secret, sanitize_error_message
 
-# Global references for signal handling
-market_data_provider = None
-trading_engine = None
-logger = None
+PRODUCT_SPECS_FALLBACK = Path("data/coinbase_product_specs.json")
+RUN_LOCK = Path(".bot.lock")
 
-
-def signal_handler(signum, frame):
-    """
-    Handle shutdown signals gracefully.
-
-    FIXED: Proper cleanup on Ctrl+C (BUG FIX #24)
-    """
-    global market_data_provider, trading_engine, logger
-
-    if logger:
-        logger.info("\n⏹️ Shutdown signal received, cleaning up...")
-
-    # Cancel pending orders
-    if trading_engine:
-        trading_engine.cleanup_pending_orders()
-
-    # Stop WebSocket
-    if market_data_provider:
-        market_data_provider.stop()
-
-    if logger:
-        logger.info("✅ Cleanup complete")
-        logger.info("=" * 60)
-        logger.info("TRADING BOT SESSION ENDED")
-        logger.info("=" * 60)
-
-    sys.exit(0)
+logger = logging.getLogger('bot')
+stop_event = threading.Event()
 
 
-def perform_health_checks(
-    rest_client: RESTClient,
-    portfolio_config,
-    product_specs_path: Path
-) -> bool:
-    """
-    Perform pre-flight health checks.
+def _handle_signal(signum, frame):
+    # Only flag shutdown here; cleanup runs on the main thread in `finally`.
+    if not stop_event.is_set():
+        logger.info("⏹️ Shutdown signal received; cancelling open orders and stopping...")
+    stop_event.set()
 
-    FIXED: Added health checks (IMPROVEMENT #29)
 
-    Args:
-        rest_client: Coinbase REST client
-        portfolio_config: Portfolio configuration
-        product_specs_path: Path to product specs file
-
-    Returns:
-        True if all checks pass, False otherwise
-    """
+def perform_health_checks(exchange: Exchange, portfolio: PortfolioConfig, catalog: ProductCatalog) -> bool:
+    """Fail-closed pre-flight checks: any check that cannot complete aborts."""
     logger.info("🏥 Performing health checks...")
 
-    # Check product specs file exists
-    if not product_specs_path.exists():
-        logger.error(f"❌ Product specs file not found: {product_specs_path}")
-        return False
-
-    # Check API connectivity
     try:
-        accounts = rest_client.get_accounts()
-        logger.info("✅ API connectivity check passed")
+        usd = exchange.usd_available()
     except Exception as e:
-        logger.error(f"❌ API connectivity check failed: {e}")
+        logger.error(f"❌ Could not verify USD balance: {sanitize_error_message(e)}")
         return False
-
-    # Check USD balance
     try:
-        usd_balance = None
-        if hasattr(accounts, 'accounts'):
-            for account in accounts.accounts:
-                if account.currency == 'USD':
-                    usd_balance = float(account.available_balance.value)
-                    break
+        fee_rate = exchange.maker_fee_rate()
+    except Exception as e:
+        fee_rate = Decimal('0')
+        logger.warning(f"⚠️ Could not read fee tier ({sanitize_error_message(e)}); checking balance without fees")
+    # Coinbase charges the fee on top of the order value for buys
+    needed = portfolio.total_investment * (1 + fee_rate)
+    if usd < needed:
+        fee_note = f" incl. {fee_rate * 100:.2f}% maker fee" if fee_rate else ""
+        logger.error(f"❌ Insufficient USD: ${usd:.2f} available, ${needed:.2f} needed{fee_note}")
+        return False
+    logger.info(f"✅ USD balance ${usd:.2f} available (maker fee {fee_rate * 100:.2f}%)")
 
-        if usd_balance is None:
-            logger.warning("⚠️ Could not verify USD balance")
-        elif usd_balance < portfolio_config.total_investment:
-            logger.error(
-                f"❌ Insufficient USD balance: "
-                f"${usd_balance:.2f} available, ${portfolio_config.total_investment:.2f} needed"
-            )
+    for product_id in portfolio.allocation:
+        spec = catalog.get_product_spec(product_id)
+        if not spec:
+            logger.error(f"❌ No product spec for {product_id}")
             return False
-        else:
-            logger.info(f"✅ USD balance check passed (${usd_balance:.2f} available)")
+        if not spec.accepts_new_orders:
+            logger.error(f"❌ {product_id} is not accepting new orders (status: {spec.status or 'unknown'})")
+            return False
 
-    except Exception as e:
-        logger.warning(f"⚠️ Balance check failed: {e}")
-
-    # Check all products are tradeable
-    try:
-        for product_id in portfolio_config.allocation.keys():
-            product = rest_client.get_product(product_id)
-            if hasattr(product, 'status') and product.status != 'online':
-                logger.error(f"❌ Product {product_id} is not online (status: {product.status})")
-                return False
-
-        logger.info(f"✅ All {len(portfolio_config.allocation)} products are online")
-
-    except Exception as e:
-        logger.warning(f"⚠️ Product status check failed: {e}")
-
-    logger.info("✅ All health checks passed")
+    logger.info(f"✅ All {len(portfolio.allocation)} products are tradeable")
     return True
 
 
-def print_portfolio_summary(portfolio_config) -> None:
-    """
-    Print portfolio allocation summary.
-
-    Args:
-        portfolio_config: Portfolio configuration
-    """
+def print_portfolio_summary(portfolio: PortfolioConfig) -> None:
     logger.info("=" * 60)
     logger.info("PORTFOLIO ALLOCATION")
-    logger.info("=" * 60)
-
-    for product_id, percentage in portfolio_config.allocation.items():
-        amount = portfolio_config.total_investment * percentage
-        logger.info(f"{product_id}: ${amount:.2f} ({percentage * 100:.1f}%)")
-
-    logger.info("=" * 60)
-    logger.info(f"TOTAL INVESTMENT: ${portfolio_config.total_investment:.2f}")
+    for product_id, amount in portfolio.amounts.items():
+        pct = portfolio.allocation[product_id]
+        logger.info(f"  {product_id}: ${amount:.2f} ({pct * 100:.1f}%)")
+    logger.info(f"TOTAL INVESTMENT: ${portfolio.total_investment:.2f}")
     logger.info("=" * 60)
 
 
 def print_execution_summary(summary: TradingSummary) -> None:
-    """
-    Print execution summary.
-
-    FIXED: Added execution summary (IMPROVEMENT #27)
-
-    Args:
-        summary: Trading summary
-    """
-    logger.info("\n" + "=" * 60)
+    logger.info("=" * 60)
     logger.info("EXECUTION SUMMARY")
-    logger.info("=" * 60)
-
-    logger.info(f"Total trades: {summary.total_trades}")
-    logger.info(f"✅ Successful: {summary.successful_trades}")
-    logger.info(f"❌ Failed: {summary.failed_trades}")
-    logger.info(f"⏱️ Total time: {summary.total_execution_time:.1f}s")
-
-    if summary.successful_trades > 0:
-        avg_time = summary.total_execution_time / summary.successful_trades
-        logger.info(f"📊 Average time per successful trade: {avg_time:.1f}s")
-
-    logger.info("\nDetailed results:")
-    for result in summary.results:
-        status = "✅" if result.success else "❌"
+    logger.info(f"Products: {summary.total_trades} | ✅ {summary.successful_trades} | ❌ {summary.failed_trades}")
+    logger.info(f"⏱️ Wall-clock time: {summary.total_execution_time:.1f}s")
+    for r in summary.results:
+        status = "✅" if r.success else "❌"
         logger.info(
-            f"  {status} {result.product_id}: "
-            f"${result.quote_amount:.2f} in {result.execution_time:.1f}s "
-            f"({result.attempts} attempts)"
+            f"  {status} {r.product_id}: ${r.filled_value:.2f} / ${r.quote_amount:.2f} "
+            f"({r.completion_percentage:.1f}%), {r.filled_size} units, "
+            f"{r.attempts} orders, {r.execution_time:.1f}s"
         )
-
-        if result.filled_size and result.filled_value:
-            logger.info(
-                f"     Filled: {result.filled_size} units for ${result.filled_value:.2f} "
-                f"({result.completion_percentage:.1f}%)"
-            )
-        elif result.filled_size:
-            logger.info(f"     Filled: {result.filled_size} units")
-
-        if result.error_message:
-            logger.info(f"     Error: {result.error_message}")
-
+        if r.error_message:
+            logger.info(f"     {r.error_message}")
     logger.info("=" * 60)
 
 
-def main() -> int:
-    """
-    Main entry point for the trading bot.
+def parse_args(argv=None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Post-only Coinbase portfolio buyer")
+    parser.add_argument("--portfolio", type=Path, default=Path("config/portfolio.yaml"),
+                        help="portfolio YAML (fractions or exact 'amounts')")
+    parser.add_argument("--balance", action="store_true",
+                        help="print available USD and maker fee rate as JSON, then exit")
+    parser.add_argument("--move-secret-to-keychain", action="store_true",
+                        help="move COINBASE_API_SECRET from .env into the macOS Keychain, then exit")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", dest="dry_run", action="store_true", default=None,
+                      help="simulate orders (overrides config.yaml)")
+    mode.add_argument("--live", dest="dry_run", action="store_false",
+                      help="place real orders (overrides config.yaml)")
+    return parser.parse_args(argv)
 
-    Returns:
-        Exit code (0 for success, 1 for error)
-    """
-    global market_data_provider, trading_engine, logger
 
-    # Register signal handlers for graceful shutdown
-    signal.signal(signal.SIGINT, signal_handler)
-    signal.signal(signal.SIGTERM, signal_handler)
-
+def print_balance(config: dict) -> int:
+    """`--balance`: one JSON line on stdout for the Mac app. No log file is written."""
+    setup_stderr_logging()
+    if config['network'].force_ipv4:
+        force_ipv4()
+    rest_client = RESTClient(api_key=config['api'].api_key, api_secret=config['api'].api_secret, timeout=10)
+    exchange = CoinbaseExchange(rest_client, config['trading'].min_api_interval)
     try:
-        # Load configuration (can't use logger yet - not initialized)
-        print("📋 Loading configuration...")
-        config = load_all_config()
-
-    except ConfigurationError as e:
-        print(f"❌ Configuration error:\n{e}")
-        return 1
-
+        result = {"usd_available": str(exchange.usd_available())}
     except Exception as e:
-        print(f"❌ Unexpected error loading configuration: {e}")
+        print(json.dumps({"error": sanitize_error_message(e, 200)}))
         return 1
+    try:
+        result["maker_fee_rate"] = str(exchange.maker_fee_rate())
+    except Exception:
+        result["maker_fee_rate"] = None
+    print(json.dumps(result))
+    return 0
+
+
+def acquire_run_lock():
+    """Only one buy at a time (e.g. two app windows, or app + terminal). Released on exit."""
+    handle = open(RUN_LOCK, "w")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        return None
+    return handle
+
+
+def main(argv=None) -> int:
+    args = parse_args(argv)
+    signal.signal(signal.SIGINT, _handle_signal)
+    signal.signal(signal.SIGTERM, _handle_signal)
+
+    if args.move_secret_to_keychain:
+        try:
+            print(f"🔐 {move_secret_to_keychain()}")
+            return 0
+        except ConfigurationError as e:
+            print(f"❌ {sanitize_error_message(e, 500)}")
+            return 1
 
     try:
-        # Setup logging
-        logger = setup_logger(
-            name=__name__,
-            log_dir=Path(config['logging'].log_directory),
-            level=config['logging'].level,
-            console_output=config['logging'].console_output,
-            max_log_files=config['logging'].max_log_files
-        )
+        print("📋 Loading configuration...")
+        config = load_all_config(portfolio_path=args.portfolio, dry_run=args.dry_run)
+    except ConfigurationError as e:
+        print(f"❌ Configuration error:\n{sanitize_error_message(e, 2000)}")
+        return 1
 
-        logger.info("🚀 COINBASE TRADING BOT - REFACTORED VERSION")
+    register_secret(config['api'].api_key)
+    register_secret(config['api'].api_secret)
+    if args.balance:
+        return print_balance(config)
 
-        # Show dry-run warning
-        if config['safety'].dry_run:
-            logger.info("🧪 DRY RUN MODE - No real orders will be placed")
+    run_lock = acquire_run_lock()
+    if run_lock is None:
+        print("❌ Another buy is already running - wait for it to finish (or stop it) first.")
+        return 1
 
-        # Print portfolio summary
-        print_portfolio_summary(config['portfolio'])
+    lc = config['logging']
+    setup_logger(Path(lc.log_directory), lc.level, lc.console_output, lc.max_log_files)
+    for warning in config['env_warnings']:
+        logger.warning(f"🔐 {warning}")
 
-        # Initialize REST client
-        logger.info("🔧 Initializing REST client...")
+    if config['network'].force_ipv4:
+        force_ipv4()
+        logger.info("🌐 IPv4-only networking enabled (matches an IPv4 API key whitelist)")
+
+    safety = config['safety']
+    portfolio: PortfolioConfig = config['portfolio']
+    products = list(portfolio.allocation)
+
+    if safety.dry_run:
+        logger.info("🧪 DRY RUN MODE - No real orders will be placed")
+    print_portfolio_summary(portfolio)
+
+    market_data = None
+    engine = None
+    try:
         rest_client = RESTClient(
             api_key=config['api'].api_key,
             api_secret=config['api'].api_secret,
-            rate_limit_headers=True
+            rate_limit_headers=True,
+            timeout=10,
         )
-        logger.info("✅ REST client initialized")
+        exchange: Exchange = CoinbaseExchange(rest_client, config['trading'].min_api_interval)
+        if safety.dry_run:
+            exchange = SimulatedExchange(exchange)
 
-        # Product specs path
-        product_specs_path = Path("data/coinbase_product_specs.json")
+        catalog = ProductCatalog.load(exchange, products, PRODUCT_SPECS_FALLBACK)
 
-        # Health checks
-        if config['safety'].enable_health_checks:
-            if not perform_health_checks(rest_client, config['portfolio'], product_specs_path):
-                logger.error("❌ Health checks failed, aborting")
-                return 1
+        if safety.enable_health_checks and not perform_health_checks(exchange, portfolio, catalog):
+            logger.error("❌ Health checks failed, aborting")
+            return 1
 
-        # Initialize precision detector
-        logger.info("📏 Loading product specifications...")
-        precision_detector = PrecisionDetector(product_specs_path)
-
-        # Calculate trade amounts
-        products = list(config['portfolio'].allocation.keys())
-        trade_amounts = {
-            product_id: config['portfolio'].total_investment * percentage
-            for product_id, percentage in config['portfolio'].allocation.items()
-        }
-
-        # Initialize market data provider
-        logger.info("📡 Initializing market data provider...")
-        market_data_provider = MarketDataProvider(
-            rest_client=rest_client,
-            api_key=config['api'].api_key,
-            api_secret=config['api'].api_secret,
-            products=products,
-            config=config['websocket']
+        market_data = MarketDataProvider(
+            exchange, config['api'].api_key, config['api'].api_secret,
+            products, config['websocket'],
         )
+        market_data.start()
+        market_data.wait_for_data(timeout=config['websocket'].connection_timeout)
 
-        # Start WebSocket
-        market_data_provider.start()
-        market_data_provider.wait_for_data(timeout=config['websocket'].connection_timeout)
-
-        # Initialize trading engine
-        logger.info("⚙️ Initializing trading engine...")
-        trading_engine = TradingEngine(
-            rest_client=rest_client,
-            market_data=market_data_provider,
-            precision_detector=precision_detector,
+        engine = TradingEngine(
+            exchange=exchange,
+            market_data=market_data,
+            catalog=catalog,
             config=config['trading'],
             circuit_breaker_config=config['circuit_breaker'],
-            dry_run=config['safety'].dry_run
+            stop_event=stop_event,
         )
+        logger.info(f"🏁 Buying {len(products)} products concurrently (run id {engine.run_prefix})")
 
-        # Execute trades
-        logger.info(f"\n🏁 Starting trade execution: {len(products)} products")
-        logger.info("=" * 60)
-
+        start = time.time()
         results: list[TradeResult] = []
-        start_total = time.time()
+        workers = min(config['trading'].max_concurrent_products, len(products))
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="buy") as pool:
+            futures = {}
+            for product_id in products:
+                spec = catalog.get_product_spec(product_id)
+                if not spec:
+                    logger.error(f"❌ No product spec for {product_id}, skipping")
+                    continue
+                amount = portfolio.amounts[product_id]
+                futures[product_id] = pool.submit(engine.execute_trade, product_id, amount, spec)
 
-        for i, (product_id, amount) in enumerate(trade_amounts.items(), 1):
-            logger.info(f"\n[{i}/{len(products)}] Processing {product_id}...")
+            # Poll so the main thread stays responsive to Ctrl+C
+            while any(not f.done() for f in futures.values()):
+                time.sleep(0.2)
 
-            # Get product spec
-            product_spec = precision_detector.get_product_spec(product_id)
-            if not product_spec:
-                logger.error(f"❌ No product spec for {product_id}, skipping")
-                continue
+            for product_id, fut in futures.items():
+                try:
+                    results.append(fut.result())
+                except Exception:
+                    logger.exception(f"💥 {product_id} trade crashed")
 
-            # Execute trade
-            result = trading_engine.execute_trade(product_id, amount, product_spec)
-            results.append(result)
-
-            if result.success:
-                logger.info(f"    ⚡ {product_id} completed in {result.execution_time:.1f}s!")
-            else:
-                logger.error(f"    ❌ {product_id} failed after {result.execution_time:.1f}s")
-
-            # Brief pause between trades
-            if i < len(products):
-                time.sleep(1)
-
-        total_time = time.time() - start_total
-
-        # Create summary
         summary = TradingSummary(
             total_trades=len(results),
             successful_trades=sum(1 for r in results if r.success),
             failed_trades=sum(1 for r in results if not r.success),
-            total_execution_time=total_time,
-            results=results
+            total_execution_time=time.time() - start,
+            results=results,
         )
-
-        # Print summary
         print_execution_summary(summary)
-
-        if config['safety'].dry_run:
+        if safety.dry_run:
             logger.info("🧪 DRY RUN COMPLETE - No real orders were placed")
 
-        logger.info("💰 All orders used post-only (maker fees)")
+        return 0 if summary.failed_trades == 0 and not stop_event.is_set() else 2
 
-        # Cleanup
-        logger.info("\n🧹 Cleaning up...")
-        trading_engine.cleanup_pending_orders()
-        market_data_provider.stop()
-
-        logger.info("=" * 60)
-        logger.info("TRADING BOT SESSION ENDED SUCCESSFULLY")
-        logger.info("=" * 60)
-
-        return 0
-
-    except KeyboardInterrupt:
-        logger.info("\n⏹️ Trading bot stopped by user")
-        return 0
-
-    except Exception as e:
-        if logger:
-            logger.error(f"💥 Unexpected error: {e}")
-            import traceback
-            logger.error(f"Traceback:\n{traceback.format_exc()}")
-        else:
-            print(f"💥 Unexpected error: {e}")
-            import traceback
-            traceback.print_exc()
-
+    except Exception:
+        logger.exception("💥 Unexpected error")
         return 1
 
     finally:
-        # Ensure cleanup happens
-        if trading_engine:
+        stop_event.set()
+        if engine:
             try:
-                trading_engine.cleanup_pending_orders()
-            except:
-                pass
-
-        if market_data_provider:
-            try:
-                market_data_provider.stop()
-            except:
-                pass
+                engine.cleanup_open_orders(products)
+            except Exception:
+                logger.exception("⚠️ Cleanup failed - check Coinbase for open orders")
+        if market_data:
+            market_data.stop()
+        logger.info("TRADING BOT SESSION ENDED")
 
 
 if __name__ == "__main__":
-    exit_code = main()
-    sys.exit(exit_code)
+    sys.exit(main())

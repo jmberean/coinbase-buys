@@ -1,339 +1,304 @@
 """
-Market data providers for real-time and historical price information.
+Real-time market and order data over the Coinbase Advanced Trade WebSocket.
 
-Handles WebSocket connections with automatic reconnection and REST API fallback.
+Channels:
+- level2:     full order book per product -> accurate best bid/ask at all times
+              (the ticker channel only updates on trades, so it goes stale)
+- user:       our own order updates -> instant fill detection, no polling
+- heartbeats: keeps the connection alive and lets the watchdog detect a dead feed
+
+A watchdog thread reconnects when no message has arrived for
+`stale_reconnect_timeout` seconds, when a sequence gap is detected, or when the
+SDK gives up retrying.
 """
 
 import json
 import logging
 import threading
 import time
+from collections import defaultdict
 from decimal import Decimal
 from typing import Optional, Tuple
 
-from coinbase.rest import RESTClient
 from coinbase.websocket import WSClient
 
-from models.types import MarketData, WebSocketConfig
-from utils.validators import validate_market_data
+from core.exchange import Exchange, ExchangeError
+
+from models.types import TERMINAL_STATUSES, OrderFill, WebSocketConfig
+from utils.validators import sanitize_error_message, validate_market_data
 
 logger = logging.getLogger(__name__)
 
 
-class MarketDataProvider:
+class OrderStore:
     """
-    Provides real-time market data with WebSocket and REST fallback.
+    Thread-safe store of the latest *cumulative* fill state per order.
 
-    Features:
-    - WebSocket streaming for low-latency updates
-    - Automatic reconnection with exponential backoff
-    - REST API fallback for reliability
-    - Thread-safe data access
-    - Graceful shutdown
+    Both WebSocket updates and REST polls are merged here. Because values are
+    cumulative and merged monotonically, the same fill can never be counted
+    twice no matter how many times an order is checked.
     """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._orders: dict[str, OrderFill] = {}
+
+    def update(
+        self,
+        order_id: str,
+        status: Optional[str],
+        filled_size: Optional[Decimal],
+        filled_value: Optional[Decimal],
+    ) -> OrderFill:
+        with self._lock:
+            cur = self._orders.setdefault(order_id, OrderFill())
+            if filled_size is not None and filled_size >= cur.filled_size:
+                cur.filled_size = filled_size
+                if filled_value is not None:
+                    cur.filled_value = max(cur.filled_value, filled_value)
+            if status:
+                # Never move a terminal order back to a non-terminal status
+                if cur.status not in TERMINAL_STATUSES or status in TERMINAL_STATUSES:
+                    cur.status = status
+            cur.updated_at = time.time()
+            return OrderFill(cur.status, cur.filled_size, cur.filled_value, cur.updated_at)
+
+    def get(self, order_id: str) -> Optional[OrderFill]:
+        with self._lock:
+            cur = self._orders.get(order_id)
+            if cur is None:
+                return None
+            return OrderFill(cur.status, cur.filled_size, cur.filled_value, cur.updated_at)
+
+
+class MarketDataProvider:
+    """Order books + order updates over WebSocket with REST fallback."""
 
     def __init__(
         self,
-        rest_client: RESTClient,
+        exchange: Exchange,
         api_key: str,
         api_secret: str,
         products: list[str],
-        config: WebSocketConfig
+        config: WebSocketConfig,
     ):
-        """
-        Initialize market data provider.
-
-        Args:
-            rest_client: Initialized REST client
-            api_key: Coinbase API key
-            api_secret: Coinbase API secret
-            products: List of product IDs to subscribe to
-            config: WebSocket configuration
-        """
-        self.rest_client = rest_client
+        self.exchange = exchange
         self.api_key = api_key
         self.api_secret = api_secret
-        self.products = products
+        self.products = list(products)
+        self._product_set = set(products)
         self.config = config
 
-        # Market data storage
-        self.market_data: dict[str, MarketData] = {}
-        self.market_data_lock = threading.Lock()
+        # Order books: product -> {'bid': {price: qty}, 'offer': {price: qty}}
+        self._books: dict[str, dict[str, dict[Decimal, Decimal]]] = {}
+        self._book_time: dict[str, float] = {}
+        self._lock = threading.Lock()
 
-        # WebSocket state
+        self.orders = OrderStore()
+
+        # Per-product wakeup events: set whenever book or order data changes
+        self._events: dict[str, threading.Event] = defaultdict(threading.Event)
+
         self.ws_client: Optional[WSClient] = None
-        self.ws_thread: Optional[threading.Thread] = None
-        self.stop_event = threading.Event()  # FIXED: Proper shutdown (BUG FIX #2)
-        self.data_received = False
+        self.stop_event = threading.Event()
+        self._reconnect_requested = threading.Event()
+        self._watchdog: Optional[threading.Thread] = None
+        self._last_message = 0.0
+        self._last_sequence: Optional[int] = None
 
-        # Reconnection state
-        self.reconnection_attempts = 0
-        self.last_connection_time = 0.0
+    # ------------------------------------------------------------------ lifecycle
 
     def start(self) -> None:
-        """Start WebSocket connection in background thread."""
         self.stop_event.clear()
-        self.ws_thread = threading.Thread(target=self._websocket_loop, daemon=True)
-        self.ws_thread.start()
-        logger.info("🔌 WebSocket thread started")
+        self._connect()
+        self._watchdog = threading.Thread(target=self._watchdog_loop, name="ws-watchdog", daemon=True)
+        self._watchdog.start()
 
     def stop(self) -> None:
-        """
-        Stop WebSocket connection gracefully.
-
-        FIXED: Proper cleanup (BUG FIX #2)
-        """
+        if self.stop_event.is_set():
+            return
         logger.info("⏹️ Stopping WebSocket connection...")
         self.stop_event.set()
-
-        # Close WebSocket client
-        if self.ws_client:
-            try:
-                self.ws_client.close()
-            except Exception as e:
-                logger.warning(f"⚠️ Error closing WebSocket: {e}")
-
-        # Wait for thread to finish (with timeout)
-        if self.ws_thread and self.ws_thread.is_alive():
-            self.ws_thread.join(timeout=5)
-
+        self._close_client()
+        if self._watchdog and self._watchdog.is_alive():
+            self._watchdog.join(timeout=5)
         logger.info("✅ WebSocket stopped")
 
-    def _websocket_loop(self) -> None:
-        """
-        Main WebSocket loop with reconnection logic.
-
-        FIXED: Proper shutdown and reconnection (BUG FIX #2, #19)
-        """
-        while not self.stop_event.is_set():
-            try:
-                self._connect_websocket()
-                self._subscribe_to_products()
-
-                # Keep alive loop
-                while not self.stop_event.is_set():
-                    time.sleep(1)
-
-                # Clean exit
-                break
-
-            except Exception as e:
-                logger.error(f"❌ WebSocket error: {e}")
-
-                if not self.config.enable_reconnection:
-                    logger.error("🚫 Reconnection disabled, stopping WebSocket")
-                    break
-
-                # Check reconnection attempts
-                self.reconnection_attempts += 1
-                if self.reconnection_attempts > self.config.max_reconnection_attempts:
-                    logger.error(
-                        f"🚨 Max reconnection attempts ({self.config.max_reconnection_attempts}) "
-                        "reached, stopping WebSocket"
-                    )
-                    break
-
-                # Exponential backoff
-                delay = (
-                    self.config.reconnection_delay *
-                    (self.config.reconnection_backoff_multiplier ** (self.reconnection_attempts - 1))
-                )
-                delay = min(delay, 60)  # Cap at 60 seconds
-
-                logger.info(
-                    f"🔄 Reconnecting in {delay}s "
-                    f"(attempt {self.reconnection_attempts}/{self.config.max_reconnection_attempts})"
-                )
-
-                # Wait with ability to interrupt
-                if self.stop_event.wait(timeout=delay):
-                    break  # Stop event was set during wait
-
-    def _connect_websocket(self) -> None:
-        """Establish WebSocket connection."""
+    def _connect(self) -> None:
         logger.info("🔌 Connecting to WebSocket...")
+        with self._lock:
+            self._books.clear()
+            self._book_time.clear()
+        self._last_sequence = None
+        self._last_message = time.time()
 
-        self.ws_client = WSClient(
+        client = WSClient(
             api_key=self.api_key,
             api_secret=self.api_secret,
-            on_message=self._on_message
+            on_message=self._on_message,
+            retry=True,
         )
+        client.open()
+        client.subscribe(product_ids=self.products, channels=["level2", "user"])
+        client.subscribe(product_ids=[], channels=["heartbeats"])
+        self.ws_client = client
+        logger.info(f"📡 Subscribed to level2 + user + heartbeats for {len(self.products)} products")
 
-        self.ws_client.open()
-        self.last_connection_time = time.time()
-        time.sleep(3)  # Allow connection to establish
+    def _close_client(self) -> None:
+        client, self.ws_client = self.ws_client, None
+        if client:
+            try:
+                client.close()
+            except Exception as e:
+                logger.debug(f"WebSocket close error: {sanitize_error_message(e)}")
 
-        logger.info("✅ WebSocket connected")
+    def _watchdog_loop(self) -> None:
+        backoff = 1.0
+        while not self.stop_event.wait(1.0):
+            client = self.ws_client
+            silent_for = time.time() - self._last_message
+            reason = None
+            if self._reconnect_requested.is_set():
+                reason = "sequence gap"
+            elif client is None:
+                reason = "no client"
+            elif getattr(client, '_background_exception', None) is not None:
+                reason = "SDK reported a connection failure"
+            elif silent_for > self.config.stale_reconnect_timeout:
+                reason = f"no messages for {silent_for:.0f}s"
 
-    def _subscribe_to_products(self) -> None:
-        """Subscribe to product ticker channels."""
-        if not self.ws_client:
-            return
-
-        logger.info(f"📡 Subscribing to ticker for {len(self.products)} products...")
-        self.ws_client.subscribe(product_ids=self.products, channels=["ticker"])
-        time.sleep(3)  # Allow subscription to process
-
-        # Reset reconnection counter on successful subscription
-        self.reconnection_attempts = 0
-
-    def _on_message(self, msg: str | dict) -> None:
-        """
-        Process WebSocket messages.
-
-        Args:
-            msg: WebSocket message (string or dict)
-        """
-        try:
-            # Parse message if string
-            if isinstance(msg, str):
-                msg = json.loads(msg)
-
-            # Handle ticker updates
-            if msg.get('channel') == 'ticker':
-                self._process_ticker_update(msg)
-
-            # Handle subscription confirmations
-            elif msg.get('channel') == 'subscriptions':
-                logger.info("✅ Subscription confirmed")
-
-        except Exception as e:
-            logger.debug(f"⚠️ WebSocket message error: {e}")
-
-    def _process_ticker_update(self, msg: dict) -> None:
-        """
-        Process ticker update message.
-
-        Args:
-            msg: Ticker message from WebSocket
-        """
-        for event in msg.get('events', []):
-            if event.get('type') not in ['snapshot', 'update']:
+            if reason is None:
+                backoff = 1.0
                 continue
 
-            for ticker in event.get('tickers', []):
-                if ticker.get('type') != 'ticker':
+            logger.warning(f"🔄 Reconnecting WebSocket ({reason})")
+            self._reconnect_requested.clear()
+            self._close_client()
+            try:
+                self._connect()
+                backoff = 1.0
+            except Exception as e:
+                logger.error(f"❌ WebSocket reconnect failed: {sanitize_error_message(e)}")
+                if self.stop_event.wait(backoff):
+                    return
+                backoff = min(backoff * 2, 30.0)
+
+    # ------------------------------------------------------------------ messages
+
+    def _on_message(self, msg) -> None:
+        try:
+            if isinstance(msg, (str, bytes)):
+                msg = json.loads(msg)
+            self._last_message = time.time()
+
+            seq = msg.get('sequence_num')
+            if isinstance(seq, int):
+                if self._last_sequence is not None and seq != self._last_sequence + 1:
+                    logger.warning(
+                        f"⚠️ WebSocket sequence gap ({self._last_sequence} → {seq}); resyncing"
+                    )
+                    self._reconnect_requested.set()
+                self._last_sequence = seq
+
+            channel = msg.get('channel')
+            if channel == 'l2_data':
+                self._process_l2(msg)
+            elif channel == 'user':
+                self._process_user(msg)
+            elif channel == 'subscriptions':
+                logger.debug(f"Subscriptions: {msg.get('events')}")
+        except Exception as e:
+            logger.debug(f"⚠️ WebSocket message error: {sanitize_error_message(e)}")
+
+    def _process_l2(self, msg: dict) -> None:
+        now = time.time()
+        touched = set()
+        with self._lock:
+            for event in msg.get('events', []):
+                product_id = event.get('product_id')
+                if product_id not in self._product_set:
                     continue
+                if event.get('type') == 'snapshot' or product_id not in self._books:
+                    self._books[product_id] = {'bid': {}, 'offer': {}}
+                book = self._books[product_id]
+                for u in event.get('updates', []):
+                    side = u.get('side')
+                    if side not in book:
+                        continue
+                    price = Decimal(u['price_level'])
+                    qty = Decimal(u['new_quantity'])
+                    if qty == 0:
+                        book[side].pop(price, None)
+                    else:
+                        book[side][price] = qty
+                self._book_time[product_id] = now
+                touched.add(product_id)
+        for product_id in touched:
+            self._events[product_id].set()
 
-                product_id = ticker.get('product_id')
-                if product_id not in self.products:
+    def _process_user(self, msg: dict) -> None:
+        for event in msg.get('events', []):
+            for o in event.get('orders', []) or []:
+                order_id = o.get('order_id')
+                if not order_id:
                     continue
+                size = _dec(o.get('cumulative_quantity'))
+                value = _dec(o.get('filled_value'))
+                if value is None and size is not None:
+                    avg = _dec(o.get('avg_price'))
+                    value = size * avg if avg is not None else None
+                self.orders.update(order_id, o.get('status'), size, value)
+                product_id = o.get('product_id')
+                if product_id:
+                    self._events[product_id].set()
 
-                best_bid = ticker.get('best_bid')
-                best_ask = ticker.get('best_ask')
+    # ------------------------------------------------------------------ queries
 
-                if not best_bid or not best_ask:
-                    continue
-
-                # Convert to Decimal
-                bid_decimal = Decimal(str(best_bid))
-                ask_decimal = Decimal(str(best_ask))
-
-                # Validate market data
-                valid, _ = validate_market_data(bid_decimal, ask_decimal)
-                if not valid:
-                    continue
-
-                # Store market data
-                with self.market_data_lock:
-                    self.market_data[product_id] = {
-                        'best_bid': bid_decimal,
-                        'best_ask': ask_decimal,
-                        'timestamp': time.time()
-                    }
-
-                self.data_received = True
-                logger.debug(f"📊 WS {product_id}: ${bid_decimal:.6f}|${ask_decimal:.6f}")
+    def wait_for_update(self, product_id: str, timeout: float) -> None:
+        """Block until new data for product_id arrives (or timeout)."""
+        ev = self._events[product_id]
+        ev.wait(timeout)
+        ev.clear()
 
     def get_market_data(self, product_id: str) -> Tuple[Optional[Decimal], Optional[Decimal], bool]:
-        """
-        Get current market data for a product.
-
-        Tries WebSocket data first, falls back to REST API if stale or unavailable.
-
-        Args:
-            product_id: Trading pair identifier
-
-        Returns:
-            Tuple of (best_bid, best_ask, success)
-        """
-        # Try WebSocket data first
-        with self.market_data_lock:
-            if product_id in self.market_data:
-                data = self.market_data[product_id]
-                age = time.time() - data['timestamp']
-
-                # Use if fresh
-                if age < self.config.data_freshness_timeout:
-                    return data['best_bid'], data['best_ask'], True
-
-                logger.debug(f"⚠️ WebSocket data stale for {product_id} ({age:.1f}s old)")
-
-        # Fallback to REST API
+        """Best bid/ask from the live book, falling back to REST if stale."""
+        with self._lock:
+            book = self._books.get(product_id)
+            age = time.time() - self._book_time.get(product_id, 0)
+            if book and book['bid'] and book['offer'] and age < self.config.data_freshness_timeout:
+                bid, ask = max(book['bid']), min(book['offer'])
+                if validate_market_data(bid, ask)[0]:
+                    return bid, ask, True
         return self._get_rest_market_data(product_id)
 
     def _get_rest_market_data(self, product_id: str) -> Tuple[Optional[Decimal], Optional[Decimal], bool]:
-        """
-        Get market data from REST API.
-
-        Args:
-            product_id: Trading pair identifier
-
-        Returns:
-            Tuple of (best_bid, best_ask, success)
-        """
         try:
-            response = self.rest_client.get_product_book(product_id, limit=1)
-
-            if not hasattr(response, 'pricebook') or not response.pricebook:
-                return None, None, False
-
-            pricebook = response.pricebook
-
-            if not pricebook.asks or not pricebook.bids:
-                return None, None, False
-
-            best_ask = Decimal(pricebook.asks[0]['price'])
-            best_bid = Decimal(pricebook.bids[0]['price'])
-
-            # Validate
-            valid, _ = validate_market_data(best_bid, best_ask)
-            if not valid:
-                return None, None, False
-
-            logger.debug(f"📊 REST {product_id}: ${best_bid:.6f}|${best_ask:.6f}")
-            return best_bid, best_ask, True
-
-        except Exception as e:
+            quote = self.exchange.best_bid_ask(product_id)
+        except ExchangeError as e:
             logger.warning(f"⚠️ REST market data failed for {product_id}: {e}")
+            quote = None
+        if quote is None:
             return None, None, False
+        return quote[0], quote[1], True
 
-    def wait_for_data(self, timeout: int = 15) -> bool:
-        """
-        Wait for WebSocket to receive initial data.
-
-        Args:
-            timeout: Maximum time to wait in seconds
-
-        Returns:
-            True if data received, False if timeout
-        """
-        logger.info("⏳ Waiting for WebSocket market data...")
-
-        for i in range(timeout):
-            if self.stop_event.is_set():
-                return False
-
-            time.sleep(1)
-
-            with self.market_data_lock:
-                available_products = list(self.market_data.keys())
-
-            if len(available_products) == len(self.products):
-                logger.info(f"✅ WebSocket ready! Got data for: {available_products}")
+    def wait_for_data(self, timeout: float) -> bool:
+        """Wait until every product has a populated book."""
+        deadline = time.time() + timeout
+        while time.time() < deadline and not self.stop_event.is_set():
+            with self._lock:
+                ready = [p for p in self.products if self._books.get(p, {}).get('bid')]
+            if len(ready) == len(self.products):
+                logger.info(f"✅ Order books ready for {len(ready)} products")
                 return True
-            elif available_products:
-                logger.debug(f"    📊 Got {len(available_products)}/{len(self.products)} products...")
-
-        logger.warning("⚠️ WebSocket timeout, using REST-only mode")
+            time.sleep(0.1)
+        logger.warning("⚠️ Not all order books ready; REST fallback will be used where needed")
         return False
+
+
+def _dec(value) -> Optional[Decimal]:
+    if value in (None, ''):
+        return None
+    try:
+        return Decimal(str(value))
+    except Exception:
+        return None

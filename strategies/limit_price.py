@@ -1,15 +1,21 @@
 """
-Limit price calculation strategies for post-only orders.
+Limit price calculation for post-only (maker) buy orders.
 
-Provides different strategies for calculating optimal limit prices
-based on market spread conditions.
+Every price returned is strictly below the best ask (so the order rests on
+the book and pays maker fees) and is a multiple of the product's price
+increment.
 """
 
 from abc import ABC, abstractmethod
-from decimal import Decimal
-from typing import Tuple
+from decimal import ROUND_DOWN, Decimal
+from typing import Optional, Tuple
 
 from models.types import PricingStrategy as PricingStrategyType
+
+
+def floor_to_increment(value: Decimal, increment: Decimal) -> Decimal:
+    """Round value down to a multiple of increment."""
+    return (value / increment).to_integral_value(rounding=ROUND_DOWN) * increment
 
 
 class PricingStrategy(ABC):
@@ -17,161 +23,33 @@ class PricingStrategy(ABC):
 
     @abstractmethod
     def calculate(
-        self,
-        best_bid: Decimal,
-        best_ask: Decimal,
-        price_increment: Decimal
-    ) -> Tuple[Decimal, PricingStrategyType]:
-        """
-        Calculate optimal limit price for post-only order.
-
-        Args:
-            best_bid: Current best bid price
-            best_ask: Current best ask price
-            price_increment: Minimum price increment for the product
-
-        Returns:
-            Tuple of (limit_price, strategy_name)
-        """
-        pass
+        self, best_bid: Decimal, best_ask: Decimal, price_increment: Decimal
+    ) -> Optional[Tuple[Decimal, PricingStrategyType]]:
+        """Return (limit_price, strategy_name), or None if no valid maker price exists."""
 
 
-class AdaptiveSpreadStrategy(PricingStrategy):
+class TopOfBookStrategy(PricingStrategy):
     """
-    Adaptive pricing strategy that adjusts based on spread width.
+    Most aggressive price that is still post-only: one tick below the ask.
 
-    Selects different pricing approaches depending on the size of the
-    bid-ask spread to optimize fill probability while maintaining
-    post-only status.
+    - Spread of one tick: join the best bid (ask - 1 tick == bid).
+    - Wider spread: ask - 1 tick, making us the best bid by a wide margin so
+      the next seller hits us first.
     """
 
     def calculate(
-        self,
-        best_bid: Decimal,
-        best_ask: Decimal,
-        price_increment: Decimal
-    ) -> Tuple[Decimal, PricingStrategyType]:
-        """
-        Calculate limit price based on spread conditions.
-
-        Strategy selection:
-        - Zero spread: Place below both bid and ask
-        - Tight spread (≤2 increments): Small buffer below ask
-        - Medium spread (≤10 increments): Between bid and ask
-        - Wide spread (>10 increments): Larger buffer below ask
-
-        Args:
-            best_bid: Current best bid price
-            best_ask: Current best ask price
-            price_increment: Minimum price increment
-
-        Returns:
-            Tuple of (limit_price, strategy_name)
-        """
-        spread = best_ask - best_bid
-
-        if spread == 0:
-            # Zero spread - go below both to ensure post-only
-            limit_price = best_bid - price_increment
-            strategy: PricingStrategyType = "zero-spread"
-
-        elif spread <= price_increment * 2:
-            # Tight spread - small buffer below ask
-            limit_price = best_ask - price_increment
-            strategy = "tight-spread"
-
-        elif spread <= price_increment * 10:
-            # Medium spread - between bid and ask
-            limit_price = best_bid + (spread / 2)
-            strategy = "mid-spread"
-
-        else:
-            # Wide spread - larger buffer below ask
-            limit_price = best_ask - (price_increment * 2)
-            strategy = "below-ask"
-
-        # FIXED: Ensure limit price is always below ask for post-only (BUG FIX #6)
+        self, best_bid: Decimal, best_ask: Decimal, price_increment: Decimal
+    ) -> Optional[Tuple[Decimal, PricingStrategyType]]:
+        # Snap the ask down to the grid first, then step one tick below it
+        limit_price = floor_to_increment(best_ask, price_increment)
         if limit_price >= best_ask:
-            limit_price = best_ask - price_increment
+            limit_price -= price_increment
 
-        # Additional safety: ensure limit price is not negative or zero
         if limit_price <= 0:
-            limit_price = price_increment
+            return None
 
+        strategy: PricingStrategyType = "join-bid" if limit_price <= best_bid else "below-ask"
         return limit_price, strategy
 
 
-class ConservativeStrategy(PricingStrategy):
-    """
-    Conservative pricing strategy that always places well below ask.
-
-    Prioritizes post-only guarantee over fill speed.
-    """
-
-    def calculate(
-        self,
-        best_bid: Decimal,
-        best_ask: Decimal,
-        price_increment: Decimal
-    ) -> Tuple[Decimal, PricingStrategyType]:
-        """
-        Calculate conservative limit price.
-
-        Always places order at least 2 increments below ask.
-
-        Args:
-            best_bid: Current best bid price
-            best_ask: Current best ask price
-            price_increment: Minimum price increment
-
-        Returns:
-            Tuple of (limit_price, strategy_name)
-        """
-        limit_price = best_ask - (price_increment * 2)
-
-        # Ensure we don't go below zero
-        if limit_price <= 0:
-            limit_price = price_increment
-
-        strategy: PricingStrategyType = "below-ask"
-        return limit_price, strategy
-
-
-class AggressiveStrategy(PricingStrategy):
-    """
-    Aggressive pricing strategy that places close to ask.
-
-    Prioritizes fill speed over post-only guarantee (may fail more often).
-    """
-
-    def calculate(
-        self,
-        best_bid: Decimal,
-        best_ask: Decimal,
-        price_increment: Decimal
-    ) -> Tuple[Decimal, PricingStrategyType]:
-        """
-        Calculate aggressive limit price.
-
-        Places order just below ask for faster fills.
-
-        Args:
-            best_bid: Current best bid price
-            best_ask: Current best ask price
-            price_increment: Minimum price increment
-
-        Returns:
-            Tuple of (limit_price, strategy_name)
-        """
-        limit_price = best_ask - price_increment
-
-        # Ensure we don't go below zero
-        if limit_price <= 0:
-            limit_price = price_increment
-
-        strategy: PricingStrategyType = "tight-spread"
-        return limit_price, strategy
-
-
-# Default strategy for the trading bot
-DEFAULT_STRATEGY = AdaptiveSpreadStrategy()
+DEFAULT_STRATEGY = TopOfBookStrategy()
