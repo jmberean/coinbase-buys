@@ -37,6 +37,12 @@ This is a completely refactored version with:
 - **🆕 Dry-Run Mode**: Test without placing real orders
 - **🆕 Health Checks**: Pre-flight validation (API connectivity, balances, product status)
 - **🆕 Graceful Shutdown**: Ctrl+C cancels pending orders and closes connections properly
+- **Orders Expire on Their Own**: Every order is good-til-date. Coinbase cancels it 60 seconds after
+  its coin's time limit, so an order left open by a crash, a force-quit or a lost network can't
+  fill hours later
+- **No Duplicate Orders**: If an order request gets no answer, the bot looks the order up and, if
+  it isn't listed yet, sends the identical request again. Coinbase never creates a second order for
+  the same `client_order_id`, so this can't buy twice
 - **Rate Limiting**: Built-in API call throttling
 - **Error Recovery**: Robust error handling with automatic retries
 - **Circuit Breakers**: Prevents infinite loops with configurable thresholds
@@ -108,10 +114,21 @@ COINBASE_API_SECRET=your_api_secret_here
 **Get API credentials:**
 1. Log into [Coinbase Advanced](https://coinbase.com/advanced-trade)
 2. Go to Settings → API
-3. Create new API key with **View** and **Trade** permissions only - **never Transfer/Withdraw**
-4. Restrict the key to your IP address, and ideally to a dedicated portfolio
-5. Copy key and secret to `.env` file (a PEM secret can be on one line with `\n` escapes, in quotes)
-6. Lock the file down: `chmod 600 .env` (the bot warns at startup if it is readable by others)
+3. Create new API key with **View** and **Trade** permissions only - **never Transfer**: a leaked
+   Transfer key could send your crypto out of the account
+4. Choose the portfolio your bank deposits land in (usually **Default**), so no moving USD
+   between portfolios is needed
+5. **Restrict the key to your IP address (required).** The key can trade everything in its
+   portfolio. It can't withdraw, but this makes a copied secret useless anywhere else
+6. Copy the key name and secret to `.env` (a PEM secret can be on one line with `\n` escapes, in
+   quotes), then `chmod 600 .env`
+7. Move the secret into the macOS Keychain, so it can't leak through backups, cloud sync or a
+   commit:
+   ```bash
+   .venv/bin/python main.py --move-secret-to-keychain
+   ```
+   It stores the secret, checks the copy reads back correctly, then removes it from `.env`. The
+   bot uses `.env` if the secret is there, otherwise the Keychain (item `coinbase-buys`)
 
 ⚠️ **Important**: Never commit your `.env` file! It's already in `.gitignore`.
 
@@ -620,7 +637,14 @@ This project is for educational and personal use. Use at your own risk.
 
 ## 📝 Changelog
 
-### v2.1.0 (Current) - Faster, accurate fills
+### Unreleased
+- Orders are good-til-date: Coinbase cancels any order still open 60s after its coin's time limit
+- A placement that gets no answer is re-sent with the same `client_order_id` (Coinbase returns the
+  existing order rather than creating a second), instead of a new order after a lookup that may lag
+- Shutdown cleanup retries listing open orders and says clearly if it couldn't check
+- API secret can live in the macOS Keychain (`main.py --move-secret-to-keychain`)
+
+### v2.1.0 - Faster, accurate fills
 - Fixed double/triple counting of partial fills (could report a 40% fill as success)
 - Fills racing a cancel are confirmed before the next order is sized (no over-buying)
 - Order size rounds down (never exceeds the remaining budget)
