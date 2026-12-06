@@ -22,7 +22,7 @@ from pathlib import Path
 
 from coinbase.rest import RESTClient
 
-from config.settings import ConfigurationError, load_all_config
+from config.settings import ConfigurationError, load_all_config, move_secret_to_keychain
 from core.exchange import CoinbaseExchange, Exchange, SimulatedExchange
 from core.market_data import MarketDataProvider
 from core.order_manager import TradingEngine
@@ -114,6 +114,8 @@ def parse_args(argv=None) -> argparse.Namespace:
                         help="portfolio YAML (fractions or exact 'amounts')")
     parser.add_argument("--balance", action="store_true",
                         help="print available USD and maker fee rate as JSON, then exit")
+    parser.add_argument("--move-secret-to-keychain", action="store_true",
+                        help="move COINBASE_API_SECRET from .env into the macOS Keychain, then exit")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", dest="dry_run", action="store_true", default=None,
                       help="simulate orders (overrides config.yaml)")
@@ -157,6 +159,14 @@ def main(argv=None) -> int:
     args = parse_args(argv)
     signal.signal(signal.SIGINT, _handle_signal)
     signal.signal(signal.SIGTERM, _handle_signal)
+
+    if args.move_secret_to_keychain:
+        try:
+            print(f"🔐 {move_secret_to_keychain()}")
+            return 0
+        except ConfigurationError as e:
+            print(f"❌ {sanitize_error_message(e, 500)}")
+            return 1
 
     try:
         print("📋 Loading configuration...")

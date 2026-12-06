@@ -141,6 +141,7 @@ class APIConfig:
     """API credentials configuration."""
     api_key: str
     api_secret: str
+    secret_source: str = ".env"   # ".env" or "keychain"
 
 
 @dataclass

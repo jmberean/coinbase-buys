@@ -4,16 +4,20 @@ Configuration loader for the trading bot.
 Loads settings from YAML files and the .env file.
 """
 
+import io
 import logging
 import os
+import re
 import stat
+import tempfile
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import yaml
 from dotenv import dotenv_values
 
+from utils import keychain
 from models.types import (
     APIConfig,
     CircuitBreakerConfig,
@@ -190,8 +194,14 @@ def check_env_file_permissions(env_path: Path) -> list[str]:
     return warnings
 
 
-def load_api_config(env_path: Path = Path(".env")) -> APIConfig:
-    """Load API credentials from the .env file (not from the process environment)."""
+def load_api_config(
+    env_path: Path = Path(".env"),
+    read_keychain: Optional[Callable[[], Optional[str]]] = None,
+) -> APIConfig:
+    """
+    API key name from .env; the secret from .env if it is there, otherwise from the macOS
+    Keychain (never from the process environment).
+    """
     if not env_path.exists():
         raise ConfigurationError(
             f".env file not found at {env_path}\n"
@@ -201,16 +211,66 @@ def load_api_config(env_path: Path = Path(".env")) -> APIConfig:
     values = dotenv_values(str(env_path))
     api_key = values.get("COINBASE_API_KEY")
     api_secret = values.get("COINBASE_API_SECRET")
+    source = ".env"
+    if not (api_secret or "").strip():
+        try:
+            api_secret = (read_keychain or keychain.read_secret)()
+        except keychain.KeychainError as e:
+            raise ConfigurationError(str(e)) from None
+        source = "keychain"
 
     valid, issues = validate_api_credentials(api_key, api_secret)
     if not valid:
         raise ConfigurationError(
             "API credentials validation failed:\n" + "\n".join(f"  - {i}" for i in issues)
+            + "\n  (the secret is read from .env, or from the macOS Keychain if .env has none)"
         )
 
-    # PEM secrets stored on one line in .env use literal "\n"
+    # PEM secrets stored on one line (in .env or the Keychain) use literal "\n"
     secret = (api_secret or "").strip().replace("\\n", "\n")
-    return APIConfig(api_key=(api_key or "").strip(), api_secret=secret)
+    return APIConfig(api_key=(api_key or "").strip(), api_secret=secret, secret_source=source)
+
+
+_SECRET_LINE = re.compile(r"^\s*(export\s+)?COINBASE_API_SECRET\s*=")
+
+
+def move_secret_to_keychain(env_path: Path = Path(".env"), keychain_file: Optional[str] = None) -> str:
+    """
+    Copy COINBASE_API_SECRET from .env into the Keychain, verify the copy, then delete it from
+    .env. Returns a message for the user. Raises ConfigurationError if nothing was stored.
+    """
+    if not env_path.exists():
+        raise ConfigurationError(f".env file not found at {env_path}")
+    text = env_path.read_text()
+    values = dotenv_values(stream=io.StringIO(text))
+    secret = (values.get("COINBASE_API_SECRET") or "").strip()
+    if not secret:
+        raise ConfigurationError("No COINBASE_API_SECRET in .env - nothing to move")
+
+    one_line = secret.replace("\\n", "\n").replace("\r\n", "\n").strip().replace("\n", "\\n")
+    try:
+        keychain.store_secret(one_line, keychain_file)
+    except keychain.KeychainError as e:
+        raise ConfigurationError(f"Could not store the secret in the Keychain: {e}") from None
+
+    new_text = "".join(l for l in text.splitlines(keepends=True) if not _SECRET_LINE.match(l))
+    expected = {k: v for k, v in values.items() if k != "COINBASE_API_SECRET"}
+    if dotenv_values(stream=io.StringIO(new_text)) != expected:
+        return ("Secret saved to the Keychain. It spans several lines in .env, so it was not removed "
+                "automatically: delete the COINBASE_API_SECRET entry from .env yourself.")
+    fd, tmp = tempfile.mkstemp(dir=env_path.parent, prefix=".env.")
+    try:
+        with os.fdopen(fd, "w") as f:   # mkstemp creates the file 0600
+            f.write(new_text)
+        os.replace(tmp, env_path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+    longest_part = max(one_line.split("\\n"), key=len)
+    if len(longest_part) >= 16 and longest_part in new_text:
+        return ("Secret moved to the Keychain, but .env still contains a copy of it "
+                "(a commented-out line?). Delete it from .env.")
+    return "Secret moved to the macOS Keychain and removed from .env."
 
 
 def load_all_config(
@@ -223,12 +283,19 @@ def load_all_config(
         trading = load_trading_config()
         if dry_run is not None:
             trading['safety'].dry_run = dry_run
+        api = load_api_config(env_path)
+        env_warnings = check_env_file_permissions(env_path)
+        if api.secret_source == ".env" and keychain.available():
+            env_warnings.append(
+                "API secret is stored in .env. Move it to the macOS Keychain: "
+                ".venv/bin/python main.py --move-secret-to-keychain"
+            )
         config = {
-            'api': load_api_config(env_path),
+            'api': api,
             'portfolio': load_portfolio_config(
                 portfolio_path, tolerance=trading['safety'].allocation_tolerance
             ),
-            'env_warnings': check_env_file_permissions(env_path),
+            'env_warnings': env_warnings,
         }
         config.update(trading)
         return config
