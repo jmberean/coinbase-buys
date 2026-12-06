@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Optional, Protocol
 
@@ -52,8 +53,8 @@ class Exchange(Protocol):
     def usd_available(self) -> Decimal: ...
     def maker_fee_rate(self) -> Decimal: ...
     def best_bid_ask(self, product_id: str) -> Optional[tuple[Decimal, Decimal]]: ...
-    def place_post_only_buy(self, client_order_id: str, product_id: str,
-                            base_size: Decimal, limit_price: Decimal) -> PlaceResult: ...
+    def place_post_only_buy(self, client_order_id: str, product_id: str, base_size: Decimal,
+                            limit_price: Decimal, expires_at: datetime) -> PlaceResult: ...
     def get_order(self, order_id: str) -> Optional[OrderSnapshot]: ...
     def list_open_orders(self, product_ids: list[str]) -> list[OrderSnapshot]: ...
     def find_order_by_client_id(self, product_id: str, client_order_id: str) -> Optional[OrderSnapshot]: ...
@@ -85,6 +86,13 @@ def _field(obj, name, default=None):
 
 def _dec(value) -> Decimal:
     return Decimal(str(value)) if value not in (None, '') else Decimal('0')
+
+
+def rfc3339(moment: datetime) -> str:
+    """UTC timestamp in the form Coinbase expects for end_time, e.g. 2026-12-05T15:30:00Z."""
+    if moment.tzinfo is None:
+        raise ValueError("expiry time must be timezone-aware")
+    return moment.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
 def _snapshot(o) -> OrderSnapshot:
@@ -149,15 +157,19 @@ class CoinbaseExchange:
                 return bid, ask
         return None
 
-    def place_post_only_buy(self, client_order_id: str, product_id: str,
-                            base_size: Decimal, limit_price: Decimal) -> PlaceResult:
-        """Raises ExchangeError when the outcome is unknown (e.g. timeout)."""
+    def place_post_only_buy(self, client_order_id: str, product_id: str, base_size: Decimal,
+                            limit_price: Decimal, expires_at: datetime) -> PlaceResult:
+        """
+        Post-only, good-til-date limit buy: Coinbase cancels it at expires_at even if this
+        process has died. Raises ExchangeError when the outcome is unknown (e.g. timeout).
+        """
         resp = self._call(
-            self.rest.limit_order_gtc_buy,
+            self.rest.limit_order_gtd_buy,
             client_order_id=client_order_id,
             product_id=product_id,
             base_size=str(base_size),
             limit_price=str(limit_price),
+            end_time=rfc3339(expires_at),
             post_only=True,
         )
         if _field(resp, 'success', False):
@@ -218,8 +230,9 @@ class SimulatedExchange:
     def best_bid_ask(self, product_id: str) -> Optional[tuple[Decimal, Decimal]]:
         return self.real.best_bid_ask(product_id)
 
-    def place_post_only_buy(self, client_order_id: str, product_id: str,
-                            base_size: Decimal, limit_price: Decimal) -> PlaceResult:
+    def place_post_only_buy(self, client_order_id: str, product_id: str, base_size: Decimal,
+                            limit_price: Decimal, expires_at: datetime) -> PlaceResult:
+        rfc3339(expires_at)  # same validation as a real order
         order_id = f"dry-run-{uuid.uuid4()}"
         logger.info(f"    🧪 DRY RUN: post-only buy {product_id} {base_size} @ {limit_price}")
         with self._lock:

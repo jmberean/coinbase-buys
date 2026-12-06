@@ -8,9 +8,15 @@ Key invariants:
 - After cancelling an order, its final fill is confirmed via REST before the
   remaining budget is computed, so fills racing the cancel are never lost.
 - Every order carries a client_order_id prefixed with this run's ID. If a
-  placement request errors out ambiguously, the open orders are searched for
-  that client_order_id before anything else is placed (no orphaned duplicates),
-  and shutdown cancels every open order carrying the run prefix.
+  placement request gets no answer, the orders are searched for that
+  client_order_id. If it isn't listed (the list can lag), the identical request
+  is sent again: Coinbase never creates a second order for a client_order_id it
+  already has, it returns the existing order. A job only moves on to a new
+  client_order_id after a clear answer; without one it stops. Shutdown cancels
+  every open order carrying the run prefix.
+- Every order is good-til-date: Coinbase cancels it ORDER_EXPIRY_MARGIN after its
+  product's time limit, so an order left open by a crash, a force-quit or a lost
+  network can't fill hours later.
 - A resting order is only cancelled/repriced when someone outbids it.
 """
 
@@ -18,6 +24,7 @@ import logging
 import threading
 import time
 import uuid
+from datetime import datetime, timezone
 from decimal import ROUND_DOWN, Decimal
 from typing import Optional
 
@@ -38,6 +45,17 @@ from utils.validators import validate_order_size
 logger = logging.getLogger(__name__)
 
 HUNDRED = Decimal('100')
+
+# Seconds after a product's time limit at which Coinbase cancels its orders by itself
+ORDER_EXPIRY_MARGIN = 60.0
+# Sends of one order (same client_order_id) while Coinbase gives no clear answer
+PLACE_ATTEMPTS = 3
+RESEND_DELAY = 0.5
+
+
+def _says_duplicate(error: Optional[str]) -> bool:
+    """Coinbase reports a reused client_order_id as DUPLICATE_CLIENT_ORDER_ID."""
+    return 'DUPLICATE' in (error or '').upper()
 
 
 def size_for_quote(quote: Decimal, price: Decimal, size_increment: Decimal) -> Decimal:
@@ -67,33 +85,68 @@ class OrderClient:
         base_size: Decimal,
         limit_price: Decimal,
         client_order_id: str,
+        expires_at: datetime,
     ) -> PlaceResult:
-        try:
-            return self.exchange.place_post_only_buy(client_order_id, product_id, base_size, limit_price)
-        except ExchangeError as e:
-            # Ambiguous: the order may or may not exist (and may even have filled already)
-            logger.warning(f"    ⚠️ Placement request errored ({e}); checking whether it landed")
-            for attempt in range(3):
-                try:
-                    found = self.exchange.find_order_by_client_id(product_id, client_order_id)
-                except ExchangeError as lookup_error:
-                    logger.warning(f"    ⚠️ Lookup attempt {attempt + 1} failed: {lookup_error}")
-                    time.sleep(0.5 * (attempt + 1))
-                    continue
-                if found is None:
-                    return PlaceResult(order_id=None, error=str(e))  # confirmed: it never landed
+        """
+        Place one order. A request that gets no answer (timeout, dropped connection) may still
+        have created it, so the client_order_id is looked up. If it isn't listed, the identical
+        request is sent again, which can't buy twice: Coinbase returns the existing order for a
+        client_order_id it already has. A rejection after a no-answer send is double-checked
+        the same way. With no clear answer after PLACE_ATTEMPTS sends, the outcome is unknown.
+        """
+        in_doubt: Optional[str] = None   # a send got no answer: an order with this id may exist
+        for attempt in range(PLACE_ATTEMPTS):
+            if attempt:
+                logger.info("    🔁 Re-sending the same order (its client_order_id can't create a second one)")
+                time.sleep(RESEND_DELAY * attempt)
+            result: Optional[PlaceResult] = None
+            try:
+                result = self.exchange.place_post_only_buy(
+                    client_order_id, product_id, base_size, limit_price, expires_at)
+            except ExchangeError as e:
+                in_doubt = str(e)
+                logger.warning(f"    ⚠️ Placement request errored ({e}); checking whether it landed")
+            if result is not None:
+                if result.success:
+                    return result
+                if in_doubt is None and not _says_duplicate(result.error):
+                    return result   # a clear rejection: no order exists with this id
+
+            checked, found = self._find(product_id, client_order_id)
+            if found is not None:
                 logger.info(f"    ✅ Order did land on the exchange: {found.order_id} ({found.status})")
                 self.market_data.orders.update(found.order_id, found.status, found.filled_size, found.filled_value)
                 return PlaceResult(order_id=found.order_id)
-            return PlaceResult(order_id=None, error=f"{e}; could not confirm whether the order exists",
-                               outcome_unknown=True)
+            if not checked:
+                break
+            if result is not None and not _says_duplicate(result.error):
+                return result       # rejected, and the lookup confirms nothing landed earlier
+            # No answer yet (or "duplicate" but not listed yet): send the identical request again
+        return PlaceResult(order_id=None, outcome_unknown=True,
+                           error=f"{in_doubt or 'duplicate client_order_id'}; "
+                                 "could not confirm whether the order exists")
 
-    def list_open_orders(self, product_ids: list[str]) -> list[OrderSnapshot]:
-        try:
-            return self.exchange.list_open_orders(product_ids)
-        except ExchangeError as e:
-            logger.warning(f"⚠️ Listing open orders failed: {e}")
-            return []
+    def _find(self, product_id: str, client_order_id: str) -> tuple[bool, Optional[OrderSnapshot]]:
+        """(checked, order) for a client_order_id; checked is False if Coinbase couldn't be asked."""
+        for attempt in range(3):
+            try:
+                return True, self.exchange.find_order_by_client_id(product_id, client_order_id)
+            except ExchangeError as e:
+                logger.warning(f"    ⚠️ Lookup attempt {attempt + 1} failed: {e}")
+                if attempt < 2:
+                    time.sleep(0.5 * (attempt + 1))
+        return False, None
+
+    def list_open_orders(self, product_ids: list[str]) -> Optional[list[OrderSnapshot]]:
+        """Open orders for these products, or None if Coinbase couldn't be asked."""
+        for attempt in range(3):
+            try:
+                return self.exchange.list_open_orders(product_ids)
+            except ExchangeError as e:
+                logger.warning(f"⚠️ Listing open orders failed (attempt {attempt + 1}): {e}")
+                if attempt < 2:
+                    time.sleep(0.5 * (attempt + 1))
+        return None
 
     def cancel(self, order_ids: list[str]) -> bool:
         order_ids = [o for o in order_ids if o]
@@ -160,6 +213,7 @@ class BuyJob:
         self.orders = engine.orders
 
         self.start = 0.0
+        self.expires_at: Optional[datetime] = None
         self.order_ids: list[str] = []
         self.current: Optional[str] = None
         self.current_price: Optional[Decimal] = None
@@ -173,8 +227,11 @@ class BuyJob:
     # ------------------------------------------------------------------ driver
 
     def run(self) -> TradeResult:
-        logger.info(f"⚡ {self.product_id}: buying ${self.target} (post-only)")
         self.start = time.time()
+        self.expires_at = datetime.fromtimestamp(
+            self.start + self.config.max_chase_time + ORDER_EXPIRY_MARGIN, tz=timezone.utc)
+        logger.info(f"⚡ {self.product_id}: buying ${self.target} (post-only; Coinbase cancels "
+                    f"any order still open at {self.expires_at.astimezone():%H:%M:%S})")
         stop_reason: Optional[str] = None
         try:
             while not self._target_reached():
@@ -244,7 +301,7 @@ class BuyJob:
             f"(${order_quote:.2f} of ${remaining:.2f} left) bid={bid} ask={ask} [{strategy}]"
         )
         result = self.orders.place_post_only_buy(
-            self.product_id, base_size, limit_price, self.orders.new_client_order_id()
+            self.product_id, base_size, limit_price, self.orders.new_client_order_id(), self.expires_at
         )
         if result.success:
             self._on_placed(result.order_id, limit_price)
@@ -373,6 +430,10 @@ class TradingEngine:
     def cleanup_open_orders(self, product_ids: list[str]) -> None:
         """Cancel every open order this run created (identified by client_order_id prefix)."""
         open_orders = self.orders.list_open_orders(product_ids)
+        if open_orders is None:
+            logger.error(f"❌ Could not check Coinbase for open orders from this run. Any still open is "
+                         f"cancelled by Coinbase {ORDER_EXPIRY_MARGIN:.0f}s after its coin's time limit")
+            return
         mine = [o.order_id for o in open_orders
                 if (o.client_order_id or '').startswith(self.run_prefix)]
         if not mine:

@@ -6,11 +6,13 @@ Run: .venv/bin/python -m unittest discover -s tests -v
 
 import threading
 import unittest
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from unittest import mock
 
 from core.exchange import CoinbaseExchange
 from core.market_data import MarketDataProvider
-from core.order_manager import TradingEngine, size_for_quote
+from core.order_manager import ORDER_EXPIRY_MARGIN, PLACE_ATTEMPTS, TradingEngine, size_for_quote
 from core.products import ProductCatalog
 from models.types import CircuitBreakerConfig, ProductSpec, TradingConfig, WebSocketConfig
 from strategies.limit_price import TopOfBookStrategy
@@ -41,6 +43,10 @@ def set_book(md, bid, ask):
         {'side': 'bid', 'price_level': bid, 'new_quantity': '1'},
         {'side': 'offer', 'price_level': ask, 'new_quantity': '1'},
     ]}]})
+
+
+def soon():
+    return datetime.now(timezone.utc) + timedelta(minutes=5)
 
 
 def run_in_thread(engine, amount='100'):
@@ -134,10 +140,35 @@ class EngineTests(unittest.TestCase):
         ex.orders['foreign'] = dict(order_id='foreign', client_order_id='someone-else', product_id=PID,
                                     size=D(1), price=D(1), status='OPEN',
                                     filled_size=D(0), filled_value=D(0))
-        engine.orders.place_post_only_buy(PID, D('0.1'), D('100'), engine.orders.new_client_order_id())
+        engine.orders.place_post_only_buy(PID, D('0.1'), D('100'), engine.orders.new_client_order_id(), soon())
         engine.cleanup_open_orders([PID])
         self.assertEqual(ex.orders['foreign']['status'], 'OPEN')
         self.assertEqual(ex.orders['o1']['status'], 'CANCELLED')
+
+    def test_cleanup_that_cannot_list_orders_says_so(self):
+        ex = FakeExchange()
+        md, engine = make(ex)
+        def down(*a, **k):
+            raise ConnectionError("network down")
+        ex.list_orders = down
+        with self.assertLogs('core.order_manager', level='ERROR') as logs, \
+             mock.patch('core.order_manager.time.sleep'):
+            engine.cleanup_open_orders([PID])
+        self.assertIn("Could not check Coinbase for open orders", "\n".join(logs.output))
+
+    def test_every_order_expires_shortly_after_the_time_limit(self):
+        """Good-til-date: an order orphaned by a crash or lost network is cancelled by Coinbase."""
+        ex = FakeExchange()
+        md, engine = make(ex, max_time=3.0)
+        started = datetime.now(timezone.utc)
+        t, out = run_in_thread(engine)
+        self.assertTrue(wait_for(lambda: ex.placed))
+        expiry = ex.orders[ex.placed[0]]['end_time']
+        latest = started + timedelta(seconds=3.0 + ORDER_EXPIRY_MARGIN + 1)
+        self.assertGreater(expiry, started + timedelta(seconds=3.0 + ORDER_EXPIRY_MARGIN - 2))
+        self.assertLessEqual(expiry, latest)
+        engine.stop_event.set()
+        t.join(5)
 
     def test_stop_event_cancels_and_returns(self):
         ex = FakeExchange()
@@ -174,6 +205,80 @@ class DuplicateSafetyTests(unittest.TestCase):
         self.assertIn("placement outcome unknown", r.error_message)
         self.assertEqual(len(ex.placed), 1)
 
+    def test_order_missing_from_the_list_after_a_timeout_is_resent_not_duplicated(self):
+        """The order landed, the reply was lost, and the first lookup misses it (list lag)."""
+        ex = FakeExchange()
+        ex.fail_next_place_after_landing = True
+        ex.new_orders_unlisted_for = 1
+        md, engine = make(ex)
+        t, out = run_in_thread(engine)
+        self.assertTrue(wait_for(lambda: len(ex.sends) >= 2, timeout=5))
+        import time; time.sleep(0.3)
+        self.assertEqual(len(ex.placed), 1, "a lagging list must not lead to a second order")
+        self.assertEqual(ex.sends[0], ex.sends[1], "the resend must reuse the client_order_id")
+        ex.fill(ex.placed[0], 1)
+        t.join(5)
+        self.assertTrue(out['r'].success)
+        self.assertLessEqual(out['r'].filled_value, D('100'))
+
+    def test_duplicate_id_reported_as_an_error_is_adopted(self):
+        ex = FakeExchange()
+        ex.fail_next_place_after_landing = True
+        ex.new_orders_unlisted_for = 1
+        ex.duplicate_reply = 'error'
+        md, engine = make(ex)
+        cid = engine.orders.new_client_order_id()
+        with mock.patch('core.order_manager.RESEND_DELAY', 0):
+            r = engine.orders.place_post_only_buy(PID, D('0.1'), D('100'), cid, soon())
+        self.assertEqual((r.success, r.order_id), (True, 'o1'))
+        self.assertEqual(ex.sends, [cid, cid])
+        self.assertEqual(len(ex.placed), 1)
+
+    def test_request_lost_before_landing_is_resent_with_the_same_id(self):
+        ex = FakeExchange()
+        ex.fail_next_place_before_landing = True
+        md, engine = make(ex)
+        cid = engine.orders.new_client_order_id()
+        with mock.patch('core.order_manager.RESEND_DELAY', 0):
+            r = engine.orders.place_post_only_buy(PID, D('0.1'), D('100'), cid, soon())
+        self.assertTrue(r.success)
+        self.assertEqual(ex.sends, [cid, cid])
+        self.assertEqual(len(ex.placed), 1)
+
+    def test_rejected_resend_is_a_plain_rejection(self):
+        """No answer, nothing landed, then Coinbase rejects the resend: the job may move on."""
+        from types import SimpleNamespace
+        ex = FakeExchange()
+        replies = iter([ConnectionError("connection reset"),
+                        SimpleNamespace(success=False, error_response={'error': 'INVALID_LIMIT_PRICE_POST_ONLY'})])
+        def place(**kw):
+            ex.sends.append(kw['client_order_id'])
+            reply = next(replies)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+        ex.limit_order_gtd_buy = place
+        md, engine = make(ex)
+        with mock.patch('core.order_manager.RESEND_DELAY', 0):
+            r = engine.orders.place_post_only_buy(PID, D('0.1'), D('100'), 'cid-1', soon())
+        self.assertFalse(r.success)
+        self.assertFalse(r.outcome_unknown)
+        self.assertIn('POST_ONLY', r.error)
+        self.assertEqual(ex.sends, ['cid-1', 'cid-1'])
+
+    def test_no_answer_to_any_resend_is_unknown(self):
+        ex = FakeExchange()
+        def no_answer(**kw):
+            ex.sends.append(kw['client_order_id'])
+            raise TimeoutError("read timed out")
+        ex.limit_order_gtd_buy = no_answer
+        md, engine = make(ex)
+        with mock.patch('core.order_manager.RESEND_DELAY', 0):
+            r = engine.orders.place_post_only_buy(PID, D('0.1'), D('100'), 'cid-1', soon())
+        self.assertTrue(r.outcome_unknown)
+        self.assertEqual(ex.sends, ['cid-1'] * PLACE_ATTEMPTS, "every resend reuses the client_order_id")
+        self.assertEqual(ex.placed, [])
+
     def test_unconfirmed_cancel_does_not_place_a_second_order(self):
         ex = FakeExchange()
         md, engine = make(ex)
@@ -194,7 +299,7 @@ class RejectionTests(unittest.TestCase):
         def place(**kw):
             ex.placed.append('rejected')
             return SimpleNamespace(success=False, error_response={'error': error})
-        ex.limit_order_gtc_buy = place
+        ex.limit_order_gtd_buy = place
 
     def test_post_only_rejections_retry_then_trip_breaker(self):
         ex = FakeExchange()
